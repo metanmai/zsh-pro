@@ -784,10 +784,6 @@ func TestWorktreeMutationRecoveryAfterLostAcknowledgement(t *testing.T) {
 
 func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentPublish, loseAcknowledgement bool) {
 	t.Helper()
-	actualGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
 	root, binary := buildFirstSyncBinary(t)
 	fixture := newFirstSyncFixture(t, root, binary, "lost-response")
 	barrier := filepath.Join(fixture.testRoot, "barrier")
@@ -835,18 +831,6 @@ IFS= read -r decision <&9
 printf '%s\n' "$reply"
 `
 	if err := os.WriteFile(filepath.Join(fixture.binDir, "zsh-pro"), []byte(shim), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	gitShim := `#!/bin/sh
-for arg do
-  if [ "$arg" = --create-reflog ]; then
-    printf '%s\n' create-ref >> ` + worktreeShellQuote(calls) + `
-    break
-  fi
-done
-exec ` + worktreeShellQuote(actualGit) + ` "$@"
-`
-	if err := os.WriteFile(filepath.Join(fixture.binDir, "git"), []byte(gitShim), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	shell, _ := fixture.shell(t, "lose-mutation-reply")
@@ -1049,17 +1033,22 @@ print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
 		}
 	}
 	wantAcknowledgements := 1
-	wantRefCreations := 0
 	if mutation == "checkout -b feature" {
 		wantAcknowledgements = 0
-		wantRefCreations = 1
+		// Check Git's durable record outside the timed operation. Wrapping
+		// every Git call bypasses the native Apple launcher optimization.
+		reflog, err := os.ReadFile(filepath.Join(fixture.runtimeRoot, "logs", "refs", "heads", "feature"))
+		creation := strings.Repeat("0", len(before.BaseOID)) + " " + before.BaseOID + " "
+		if err != nil || bytes.Count(reflog, []byte{'\n'}) != 1 ||
+			!bytes.HasPrefix(reflog, []byte(creation)) || !bytes.Contains(reflog, []byte("\tzsh-pro worktree ")) {
+			t.Fatalf("expected one journaled creation of feature at its original base, read error: %v", err)
+		}
 	}
 	log, err := os.ReadFile(calls)
 	if err != nil || strings.Count(string(log), "mutate\n") != 1 ||
 		strings.Count(string(log), "mutation-result\n") != wantResultCalls ||
 		strings.Count(string(log), "prepare\n") != wantPrepareCalls ||
 		strings.Count(string(log), "acknowledge\n") != wantAcknowledgements+wantAckRetries ||
-		strings.Count(string(log), "create-ref\n") != wantRefCreations ||
 		recordedAcknowledgements != wantAcknowledgements ||
 		final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) ||
 		final.Shells[strings.Repeat("d", 64)].AppliedRevision != wantRevision {
