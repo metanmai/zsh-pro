@@ -1,0 +1,45 @@
+name: Verify ZSH Pro
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .go-version
+      - name: Install zsh on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y zsh
+      - name: Verify native macOS filesystem and keychain behavior
+        if: runner.os == 'macOS'
+        run: scripts/verify-phase06-macos-runtime.sh "$GITHUB_SHA"
+      - name: Verify portable shell transport and two-terminal behavior
+        shell: bash
+        run: |
+          zsh --version
+          git --version
+          results=$(go test -v -count=1 ./core/shell/zsh -run '^(TestWorktreePortableOwnedTransport|TestWorktreeTwoShellEndToEnd)$') || { echo "$results"; exit 1; }
+          echo "$results"
+          for check in TestWorktreePortableOwnedTransport TestWorktreeTwoShellEndToEnd; do
+            grep -q "^--- PASS: $check " <<< "$results"
+          done
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -p 1 -count=1 ./... -timeout=6m
