@@ -695,7 +695,12 @@ _zp_worktree_capture() {
     for name in "${(@ok)options}"; do
       (( ++scan_count % 64 != 0 )) || _zp_worktree_budget_check "$deadline" || return 124
       option_state="${options[$name]}"
-      _zp_worktree_capture_append_record "$deadline" R option "$name" boolean 1 "$option_state" || return $?
+      # zsh/parameter supplies canonical ASCII names and on/off values. The
+      # six NUL-terminated fields have 21 fixed bytes plus name and value.
+      (( ++snapshot_records <= 10000 )) || return 1
+      (( (snapshot_bytes += 21 + ${#name} + ${#option_state}) <= 2097152 )) || return 1
+      _ZP_WORKTREE_CAPTURE_FIELDS+=(R option "$name" boolean 1 "$option_state")
+      _ZP_WORKTREE_CAPTURE_COUNTS+=(6)
     done
     _zp_worktree_budget_check "$deadline" || return 124
     _ZP_WORKTREE_CAPTURE_FIELDS+=(E)
@@ -723,7 +728,7 @@ _zp_worktree_write_scalar_record() {
 _zp_worktree_write_snapshot_records() {
   local tag="$1" fields_name="$2" counts_name="$3" deadline="$4" payload marker LC_ALL=C
   local -i offset=0 count length end addition snapshot_bytes=0 snapshot_records=0
-  local -a fields counts record
+  local -a fields counts record encoded
   _zp_worktree_budget_check "$deadline" || return 124
   fields=("${(@P)fields_name}")
   counts=("${(@P)counts_name}")
@@ -750,10 +755,11 @@ _zp_worktree_write_snapshot_records() {
     addition=$(( ${#tag} + 1 + ${#length} + 1 + length + 1 ))
     (( ZP_WORKTREE_FRAME_BYTES <= 2101248 - addition )) || return 1
     (( ZP_WORKTREE_FRAME_BYTES += addition, ++ZP_WORKTREE_FRAME_RECORDS_WRITTEN ))
-    builtin printf '%s %s\n%s\n' "$tag" "$length" "$payload"
+    encoded+=("$tag $length"$'\n'"$payload"$'\n')
     offset=$end
   done
-  (( offset == ${#fields} && snapshot_records <= 10000 && snapshot_bytes <= 2097152 ))
+  (( offset == ${#fields} && snapshot_records <= 10000 && snapshot_bytes <= 2097152 )) || return 1
+  builtin print -rn -- "${(j::)encoded}"
 }
 
 _zp_worktree_write_frame() {

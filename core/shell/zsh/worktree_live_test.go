@@ -483,6 +483,8 @@ typeset -g ZP_WORKTREE_LAST_ERROR='' ZP_WORKTREE_OPERATION_SEQUENCE=0
 typeset -ga ZP_WORKTREE_BASELINE_FIELDS=(ZP_LIVE_SNAPSHOT 1 E)
 typeset -ga ZP_WORKTREE_BASELINE_COUNTS=(2 1)
 typeset -gi ZP14_CAPTURE_COUNT=0
+# This patch-recovery fixture has no backing service or release credential.
+_zp_worktree_detach() { _zp_worktree_disable; }
 _zp_worktree_ensure_attached() { typeset -g ZP_WORKTREE_ATTACHED_NOW=0; return 0 }
 _zp_worktree_capture() {
   (( ++ZP14_CAPTURE_COUNT ))
@@ -617,6 +619,7 @@ typeset -g ZP14_TRANSITION_SOURCE=` + worktreeShellQuote(transition) + `
 typeset -g ZP_WORKTREE_ATTACHED=1 ZP_WORKTREE_ATTACHED_NOW=0 ZP_WORKTREE_APPLIED_REVISION=5 ZP_WORKTREE_LAST_ERROR=''
 typeset -g ZP_WORKTREE_OPERATION_SEQUENCE=0
 typeset -ga ZP_WORKTREE_BASELINE_FIELDS=(ZP_LIVE_SNAPSHOT 1 E) ZP_WORKTREE_BASELINE_COUNTS=(2 1)
+_zp_worktree_detach() { _zp_worktree_disable; }
 _zp_worktree_ensure_attached() { typeset -g ZP_WORKTREE_ATTACHED_NOW=0; return 0 }
 _zp_worktree_capture() { _ZP_WORKTREE_CAPTURE_FIELDS=(ZP_LIVE_SNAPSHOT 1 E); _ZP_WORKTREE_CAPTURE_COUNTS=(2 1); return 0 }
 _zp_worktree_budget_check() { return 0 }

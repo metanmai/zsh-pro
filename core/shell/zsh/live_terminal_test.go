@@ -1542,15 +1542,18 @@ run_bounded() {
     timeout "$runtime_timeout" "$@"
     return $?
   fi
-  "$@" &
+  # Asynchronous POSIX shell commands otherwise inherit /dev/null on stdin.
+  exec 3<&0
+  "$@" <&3 3<&- &
   runtime_child=$!
+  exec 3<&-
   (
     sleep "$runtime_timeout"
     if kill -0 "$runtime_child" 2>/dev/null; then
       kill -TERM "$runtime_child" 2>/dev/null || :
       exit 124
     fi
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   runtime_watchdog=$!
   wait "$runtime_child"
   runtime_child_rc=$?
