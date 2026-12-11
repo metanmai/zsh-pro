@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3274,8 +3275,55 @@ func TestCommitIngestDifferentProfilesConflict(t *testing.T) {
 }
 
 func TestCreateFromForMutationReportsExactRefDurability(t *testing.T) {
-	store := newWorktreeStore(t, nil)
-	if !reflect.ValueOf(store).MethodByName("CreateFromForMutation").IsValid() {
-		t.Fatal("Store must expose the typed checkout create-ref and exact-readback outcome")
+	ctx := context.Background()
+	repository := newWorktreeStore(t, nil)
+	base, err := repository.git.revParse(ctx, "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := strings.Repeat("a", 64)
+	want := RefMutationOutcome{Present: true, Exact: true, Durable: true}
+	if got, err := repository.CreateFromForMutation(ctx, "created", base, proof); err != nil || got != want {
+		t.Fatalf("created ref = %+v, %v", got, err)
+	}
+	if got, err := repository.CreateFromForMutation(ctx, "created", base, proof); !errors.Is(err, ErrProfileExists) || got != (RefMutationOutcome{Present: true}) {
+		t.Fatalf("existing ref CAS rejection = %+v, %v", got, err)
+	}
+	if got, err := repository.ObserveWorkflowMutationRef(ctx, "created", base, strings.Repeat("b", 64)); err != nil || got != (RefMutationOutcome{Present: true}) {
+		t.Fatalf("same-OID foreign proof = %+v, %v", got, err)
+	}
+	external, err := repository.CommitWorktree(ctx, "main", base, exactWorktreeDocument(), "foreign")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"exact", "foreign", "absent"} {
+		t.Run(stage, func(t *testing.T) {
+			branch := "uncertain-" + stage
+			updateCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			runner := repository.git
+			repository.git.beforeStart = func(args []string) {
+				if !slices.Contains(args, "update-ref") {
+					return
+				}
+				switch stage {
+				case "exact":
+					if _, err := runner.run(ctx, args...); err != nil {
+						t.Fatal(err)
+					}
+				case "foreign":
+					if err := runner.updateRefCAS(ctx, "refs/heads/"+branch, external.OID, strings.Repeat("0", len(base))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+			}
+			t.Cleanup(func() { repository.git = runner })
+			got, err := repository.CreateFromForMutation(updateCtx, branch, base, proof)
+			want := RefMutationOutcome{Present: stage != "absent", Exact: stage == "exact"}
+			if err == nil || got != want {
+				t.Fatalf("interrupted %s create = %+v, %v, want %+v", stage, got, err, want)
+			}
+		})
 	}
 }

@@ -1492,8 +1492,10 @@ type serviceHarness struct {
 }
 
 type workflowRepository struct {
-	branches  map[string]string
-	documents map[string]model.CommittedWorktree
+	afterCreate func() error
+	createdBy   map[string]string
+	branches    map[string]string
+	documents   map[string]model.CommittedWorktree
 
 	commitCalls  int
 	createCalls  int
@@ -1536,6 +1538,14 @@ func (repository realGitWorkflowRepository) ResolveWorktreeRevision(ctx context.
 
 func (repository realGitWorkflowRepository) ReadWorktreeRevision(ctx context.Context, revision string) (model.CommittedWorktree, error) {
 	return repository.store.ReadWorktreeRevision(ctx, revision)
+}
+
+func (repository realGitWorkflowRepository) CreateFromForMutation(ctx context.Context, branch, oid string, proof ...string) (storepkg.RefMutationOutcome, error) {
+	return repository.store.CreateFromForMutation(ctx, branch, oid, proof...)
+}
+
+func (repository realGitWorkflowRepository) ObserveWorkflowMutationRef(ctx context.Context, branch, oid string, proof ...string) (storepkg.RefMutationOutcome, error) {
+	return repository.store.ObserveWorkflowMutationRef(ctx, branch, oid, proof...)
 }
 
 func (repository realGitWorkflowRepository) CreateFrom(ctx context.Context, branch, baseOID string) error {
@@ -1615,6 +1625,30 @@ func (repository *workflowRepository) ReadWorktreeRevision(_ context.Context, re
 		return model.CommittedWorktree{}, errors.New("worktree revision is unavailable")
 	}
 	return model.NewCommittedWorktree(document.Source, document.Projection), nil
+}
+
+func (repository *workflowRepository) CreateFromForMutation(ctx context.Context, branch, oid string, proof ...string) (storepkg.RefMutationOutcome, error) {
+	if err := repository.CreateFrom(ctx, branch, oid); err != nil {
+		return storepkg.RefMutationOutcome{}, err
+	}
+	if repository.createdBy == nil {
+		repository.createdBy = make(map[string]string)
+	}
+	repository.createdBy[branch] = proof[0]
+	outcome := storepkg.RefMutationOutcome{Present: true, Exact: true, Durable: true}
+	if repository.afterCreate != nil {
+		if err := repository.afterCreate(); err != nil {
+			outcome.Durable = false
+			return outcome, err
+		}
+	}
+	return outcome, nil
+}
+
+func (repository *workflowRepository) ObserveWorkflowMutationRef(_ context.Context, branch, oid string, proof ...string) (storepkg.RefMutationOutcome, error) {
+	observed, present := repository.branches[branch]
+	exact := present && observed == oid && (len(proof) == 0 || repository.createdBy[branch] == proof[0])
+	return storepkg.RefMutationOutcome{Present: present, Exact: exact, Durable: exact && len(proof) != 0}, nil
 }
 
 func (repository *workflowRepository) CreateFrom(_ context.Context, branch, baseOID string) error {
@@ -1875,22 +1909,255 @@ func serviceReceiptCount(state State, operationID string) int {
 	return count
 }
 
+func reopenMutationService(t *testing.T, h serviceHarness, repository Repository) *Service {
+	t.Helper()
+	if err := h.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStateStore(h.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStateStore(t, reopened) })
+	service, err := NewService(reopened, NewRegistry(fakeLiveSecretPolicy{}), repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service
+}
+
 func TestWorkflowMutationRecoversJournalAcrossReopenWithoutReplay(t *testing.T) {
-	h, _ := workflowServiceHarness(t)
-	if !reflect.ValueOf(h.service).MethodByName("RecoverWorkflowMutation").IsValid() {
-		t.Fatal("matching authenticated requests need an explicit reopen recovery entry point")
+	ctx := context.Background()
+	for _, name := range []string{"reset", "malformed", "rebound", "wrong-capability", "cross-shell", "mismatch", "competing"} {
+		t.Run(name, func(t *testing.T) {
+			h, repository := workflowServiceHarness(t)
+			credential := serviceCredential(t, "shell-owner", 'Q')
+			other := serviceCredential(t, "shell-other", 'R')
+			h.attach(t, credential, "attach")
+			h.attach(t, other, "attach")
+			h.makeDirty(t, serviceUpdate(serviceIdentity("EDITOR"), "discard"))
+			before := h.state(t)
+			h.store.faults.beforeRename = func() error { return ErrRecoveryRequired }
+			request := WorkflowMutationRequest{Credential: credential, OperationID: "durable-reset", Kind: MutationResetHard}
+			result, err := h.service.ExecuteWorkflowMutation(ctx, request)
+			if !errors.Is(err, ErrRecoveryRequired) || result != (WorkflowMutationResult{RecoveryRequired: true}) {
+				t.Fatalf("reset before rename = %+v, %v", result, err)
+			}
+			if err := h.service.SetAutoApplyDefault(ctx, false); !errors.Is(err, ErrRecoveryRequired) {
+				t.Fatalf("competing canonical update = %v", err)
+			}
+			match := request
+			path := filepath.Join(h.root, mutationJournalName)
+			payload, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "malformed":
+				payload = append(payload, ' ')
+				if err := os.WriteFile(path, payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "rebound":
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-capability":
+				match.Credential = serviceCredential(t, credential.ShellID, 'Z')
+			case "cross-shell":
+				match.Credential = other
+			case "mismatch":
+				match.Kind, match.Branch = MutationCheckout, "main"
+			case "competing":
+				match.OperationID = "other-reset"
+			}
+			reopened := reopenMutationService(t, h, repository)
+			readCount := repository.readCalls
+			result, err = reopened.RecoverWorkflowMutation(ctx, match)
+			if name != "reset" {
+				wantErr := ErrRecoveryRequired
+				if name == "wrong-capability" {
+					wantErr = ErrUnauthorized
+				}
+				if !errors.Is(err, wantErr) || result.Committed || result.Revision != 0 || repository.readCalls != readCount {
+					t.Fatalf("foreign recovery = %+v, %v, repository reads = %d", result, err, repository.readCalls-readCount)
+				}
+				observed, readErr := os.ReadFile(path)
+				if readErr != nil || !bytes.Equal(observed, payload) {
+					t.Fatalf("foreign journal changed: %v", readErr)
+				}
+				return
+			}
+			want := WorkflowMutationResult{Committed: true, Revision: before.HeadRevision + 1}
+			if err != nil || result != want {
+				t.Fatalf("reset recovery = %+v, %v", result, err)
+			}
+			readCount = repository.readCalls
+			for _, call := range []func(context.Context, WorkflowMutationRequest) (WorkflowMutationResult, error){
+				reopened.RecoverWorkflowMutation, reopened.ExecuteWorkflowMutation,
+			} {
+				if got, err := call(ctx, request); err != nil || got != want {
+					t.Fatalf("replay = %+v, %v", got, err)
+				}
+			}
+			state, err := reopened.store.Read(ctx)
+			if err != nil || state.HeadRevision != want.Revision || len(state.Events) != len(before.Events)+1 ||
+				len(state.OperationReceipts) != len(before.OperationReceipts)+1 || repository.readCalls != readCount {
+				t.Fatalf("replay changed state or read Git: revision %d, events %d, receipts %d, err %v", state.HeadRevision, len(state.Events), len(state.OperationReceipts), err)
+			}
+		})
 	}
 }
 
 func TestCheckoutCreateCrossResourceFaultMatrix(t *testing.T) {
-	h, repository := workflowServiceHarness(t)
-	h.store.faults.fileSync = func(int) error {
-		if _, exists := repository.branches["feature"]; exists {
-			t.Fatal("branch creation preceded the journal file sync")
-		}
+	fault := errors.New("interrupted checkout create")
+	for _, stage := range []string{"before-journal", "after-create", "canceled-after-create", "after-rename", "before-clear", "response-loss", "foreign-exact", "ref-moved"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			h, repository := workflowServiceHarness(t)
+			credential := serviceCredential(t, "shell-owner", 'Q')
+			h.attach(t, credential, "attach")
+			before := h.state(t)
+			request := WorkflowMutationRequest{Credential: credential, OperationID: "create-branch", Kind: MutationCheckout, Branch: "feature", Create: true}
+			executeCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			switch stage {
+			case "before-journal":
+				h.store.faults.beforeJournal = func() error { return fault }
+			case "after-create", "ref-moved":
+				repository.afterCreate = func() error { return fault }
+			case "canceled-after-create":
+				repository.afterCreate = func() error {
+					cancel()
+					return executeCtx.Err()
+				}
+			case "after-rename":
+				h.store.faults.afterRename = func() error { return fault }
+			case "before-clear":
+				h.store.faults.beforeJournalClear = func() error { return fault }
+			case "response-loss":
+				h.store.faults.afterMutationComplete = func() error { return fault }
+			case "foreign-exact":
+				h.store.faults.dirSync = func(int) error { return fault }
+			}
+			result, err := h.service.ExecuteWorkflowMutation(executeCtx, request)
+			wantRef := stage != "before-journal" && stage != "foreign-exact"
+			wantRecovery := stage != "before-journal" && stage != "response-loss"
+			if err == nil || result.Committed != wantRef || result.RecoveryRequired != wantRecovery {
+				t.Fatalf("checkout -b = %+v, %v", result, err)
+			}
+			_, refPresent := repository.branches[request.Branch]
+			if refPresent != wantRef || (repository.createCalls == 1) != wantRef {
+				t.Fatalf("ref present = %v, creates = %d", refPresent, repository.createCalls)
+			}
+			if stage == "foreign-exact" {
+				repository.branches[request.Branch] = before.BaseOID
+			}
+			if stage == "ref-moved" {
+				repository.branches[request.Branch] = strings.Repeat("f", 40)
+			}
+			reopened := reopenMutationService(t, h, repository)
+			if stage == "foreign-exact" || stage == "ref-moved" {
+				creates := repository.createCalls
+				got, err := reopened.RecoverWorkflowMutation(ctx, request)
+				if !errors.Is(err, ErrRecoveryRequired) || got != (WorkflowMutationResult{RecoveryRequired: true}) || repository.createCalls != creates {
+					t.Fatalf("contradictory-ref recovery = %+v, %v, create count %d", got, err, repository.createCalls)
+				}
+				return
+			}
+			result, err = reopened.RecoverWorkflowMutation(ctx, request)
+			if stage == "before-journal" {
+				if err != nil || result != (WorkflowMutationResult{}) {
+					t.Fatalf("recovery started missing journal: %+v, %v", result, err)
+				}
+				result, err = reopened.ExecuteWorkflowMutation(ctx, request)
+			}
+			want := WorkflowMutationResult{Committed: true, Revision: before.HeadRevision}
+			if err != nil || result != want || repository.createCalls != 1 {
+				t.Fatalf("create recovery = %+v, %v, creates %d", result, err, repository.createCalls)
+			}
+			if got, err := reopened.ExecuteWorkflowMutation(ctx, request); err != nil || got != want || repository.createCalls != 1 {
+				t.Fatalf("create replay = %+v, %v, creates %d", got, err, repository.createCalls)
+			}
+			state, err := reopened.store.Read(ctx)
+			if err != nil || state.Branch != request.Branch || state.BaseOID != before.BaseOID || state.HeadRevision != before.HeadRevision ||
+				len(state.Events) != len(before.Events) || len(state.OperationReceipts) != len(before.OperationReceipts)+1 {
+				t.Fatalf("canonical create state = %q %q revision %d, events %d, receipts %d, err %v",
+					state.Branch, state.BaseOID, state.HeadRevision, len(state.Events), len(state.OperationReceipts), err)
+			}
+		})
+	}
+}
+
+func TestWorkflowMutationCancellationWhileAnotherRequestOwnsStore(t *testing.T) {
+	h, _ := workflowServiceHarness(t)
+	credential := serviceCredential(t, "shell-owner", 'Q')
+	h.attach(t, credential, "attach")
+	locked, release := make(chan struct{}), make(chan struct{})
+	first := make(chan error, 1)
+	h.store.faults.beforeJournal = func() error {
+		close(locked)
+		<-release
 		return ErrRecoveryRequired
 	}
-	if err := h.service.Checkout(context.Background(), "feature", true); !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("checkout -b journal sync fault = %v", err)
+	go func() {
+		first <- h.service.ResetHard(context.Background())
+	}()
+	<-locked
+	defer func() {
+		close(release)
+		if err := <-first; !errors.Is(err, ErrRecoveryRequired) {
+			t.Errorf("lock owner = %v", err)
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(start)
+		_, err := h.service.ExecuteWorkflowMutation(ctx, WorkflowMutationRequest{Credential: credential, OperationID: "waiting", Kind: MutationResetHard})
+		done <- err
+	}()
+	<-start
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter = %v", err)
+	}
+}
+
+func TestWorkflowMutationRealGitReopen(t *testing.T) {
+	ctx := context.Background()
+	h, repository := realGitWorkflowHarness(t)
+	credential := serviceCredential(t, "shell-real", 'Q')
+	h.attach(t, credential, "attach")
+	h.store.faults.afterRename = func() error { return ErrRecoveryRequired }
+	request := WorkflowMutationRequest{Credential: credential, OperationID: "real-create", Kind: MutationCheckout, Branch: "feature/nested", Create: true}
+	observed, err := h.service.ExecuteWorkflowMutation(ctx, request)
+	if !errors.Is(err, ErrRecoveryRequired) || !observed.Committed || !observed.RecoveryRequired {
+		t.Fatalf("real Git ambiguous create checkout = %+v, %v", observed, err)
+	}
+	reopened := reopenMutationService(t, h, repository)
+	got, err := reopened.RecoverWorkflowMutation(ctx, request)
+	if want := (WorkflowMutationResult{Committed: true, Revision: observed.Revision}); err != nil || got != want {
+		t.Fatalf("real Git reopen = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func TestWorkflowCommandMutationReopen(t *testing.T) {
+	ctx := context.Background()
+	h, repository := workflowServiceHarness(t)
+	h.store.faults.afterRename = func() error { return ErrRecoveryRequired }
+	if err := h.service.Checkout(ctx, "feature", true); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("partial command checkout = %v", err)
+	}
+	reopened := reopenMutationService(t, h, repository)
+	if err := reopened.Checkout(ctx, "another", true); !errors.Is(err, ErrRecoveryRequired) || repository.createCalls != 1 {
+		t.Fatalf("competing command = %v, creates %d", err, repository.createCalls)
+	}
+	if err := reopened.Checkout(ctx, "feature", true); err != nil || repository.createCalls != 1 {
+		t.Fatalf("command reopen = %v, creates %d", err, repository.createCalls)
 	}
 }

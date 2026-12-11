@@ -5,8 +5,11 @@ package worktree
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +17,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -24,6 +26,8 @@ import (
 
 const (
 	stateFileName                     = "worktree.json"
+	mutationJournalName               = "worktree-operation"
+	maxMutationJournalBytes           = 2048
 	stateLockFileName                 = "worktree.lock"
 	stateForensicFileName             = "events.jsonl"
 	stateRecoveredPersistenceFileName = "recovered-persistence"
@@ -57,12 +61,16 @@ type stateStoreFaults struct {
 	beforeRename          func() error
 	afterRename           func() error
 	afterDirSync          func() error
+	beforeJournal         func() error
+	beforeJournalClear    func() error
+	afterJournalUnlink    func() error
+	afterMutationComplete func() error
 }
 
 // StateStore owns a duplicate of one authenticated private runtime-root
 // descriptor. All mutable authority is addressed relative to that descriptor.
 type StateStore struct {
-	lifecycle sync.Mutex
+	lifecycle chan struct{}
 	root      *os.File
 	identity  stateRootMetadata
 	closed    bool
@@ -114,17 +122,17 @@ func newStateStoreOwnedRoot(root *os.File) (*StateStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &StateStore{root: root, identity: metadata}, nil
+	return &StateStore{root: root, identity: metadata, lifecycle: make(chan struct{}, 1)}, nil
 }
 
 // Close releases the Store-owned descriptor exactly once. It never closes a
 // descriptor supplied to NewStateStoreFromAuthenticatedRoot.
 func (s *StateStore) Close() error {
-	if s == nil {
+	if s == nil || s.lifecycle == nil {
 		return nil
 	}
-	s.lifecycle.Lock()
-	defer s.lifecycle.Unlock()
+	s.lifecycle <- struct{}{}
+	defer func() { <-s.lifecycle }()
 	if s.closed {
 		return nil
 	}
@@ -139,32 +147,62 @@ func (s *StateStore) Close() error {
 
 func (s *StateStore) Read(ctx context.Context) (State, error) {
 	var result State
-	err := s.WithTransaction(ctx, func(state *State) error {
+	err := s.withTransaction(ctx, true, func(state *State) error {
 		result = cloneState(*state)
 		return nil
 	})
 	return result, err
 }
 
-// WithTransaction serializes one load/validate/mutate/atomic-replace cycle
-// under a descriptor-relative advisory lock. The caller controls all waiting
-// through ctx; the Store never extends or substitutes the deadline.
+// WithTransaction serializes one descriptor-relative state transaction.
 func (s *StateStore) WithTransaction(ctx context.Context, mutate func(*State) error) error {
-	if s == nil {
+	return s.withTransaction(ctx, false, mutate)
+}
+
+func (s *StateStore) withTransaction(ctx context.Context, readOnly bool, mutate func(*State) error) error {
+	if mutate == nil {
+		return errors.New("state transaction requires a callback")
+	}
+	return s.withStateLock(ctx, func(lock *os.File) error {
+		state, previous, pending, err := s.loadTransaction(lock)
+		if err != nil {
+			return err
+		}
+		journal, err := s.openMutationJournal()
+		if err != nil {
+			return err
+		}
+		if journal != nil {
+			_ = journal.Close()
+			if readOnly {
+				return mutate(&state)
+			}
+			return ErrRecoveryRequired
+		}
+		if err := mutate(&state); err != nil {
+			return err
+		}
+		return s.installTransaction(ctx, lock, state, previous, pending, nil)
+	})
+}
+
+func (s *StateStore) withStateLock(ctx context.Context, run func(*os.File) error) error {
+	if s == nil || s.lifecycle == nil {
 		return ErrStateStoreClosed
 	}
 	if ctx == nil {
 		return errors.New("state transaction requires a context")
 	}
-	if mutate == nil {
-		return errors.New("state transaction requires a callback")
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	s.lifecycle.Lock()
-	defer s.lifecycle.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.lifecycle <- struct{}{}:
+	}
+	defer func() { <-s.lifecycle }()
 	if s.closed || s.root == nil {
 		return ErrStateStoreClosed
 	}
@@ -193,24 +231,31 @@ func (s *StateStore) WithTransaction(ctx context.Context, mutate func(*State) er
 		return err
 	}
 
+	return run(lock)
+}
+
+func (s *StateStore) loadTransaction(lock *os.File) (State, []byte, bool, error) {
 	state, previous, err := s.readCanonical()
 	if err != nil {
-		return err
+		return State{}, nil, false, err
 	}
-	recoveredPersistencePending, err := s.hasRecoveredPersistenceMarker(lock)
+	pending, err := s.hasRecoveredPersistenceMarker(lock)
 	if err != nil {
-		return err
+		return State{}, nil, false, err
 	}
-	if recoveredPersistencePending {
+	if pending {
 		projectRecoveredPersistence(&state)
 	}
-	if err := mutate(&state); err != nil {
-		return err
-	}
-	recoveredPersistenceProjected := false
-	if recoveredPersistencePending {
-		recoveredPersistenceProjected = projectRecoveredPersistence(&state)
-	}
+	return state, previous, pending, nil
+}
+
+type canonicalInstall struct {
+	renamed         bool
+	directorySynced bool
+}
+
+func (s *StateStore) installTransaction(ctx context.Context, lock *os.File, state State, previous []byte, pending bool, install *canonicalInstall) error {
+	recoveredPersistenceProjected := pending && projectRecoveredPersistence(&state)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -232,7 +277,7 @@ func (s *StateStore) WithTransaction(ctx context.Context, mutate func(*State) er
 		return s.authenticateRoot()
 	}
 	if canonicalChanged {
-		if err := s.replaceCanonical(next); err != nil {
+		if err := s.replaceCanonicalObserved(next, install); err != nil {
 			return err
 		}
 		if err := s.authenticateRoot(); err != nil {
@@ -385,7 +430,7 @@ func (s *StateStore) authenticateLockBinding(lock *os.File) error {
 	return nil
 }
 
-func (s *StateStore) authenticateRecoveredPersistenceAuthority(lock *os.File) error {
+func (s *StateStore) authenticateWriteAuthority(lock *os.File) error {
 	if err := s.authenticateRoot(); err != nil {
 		return err
 	}
@@ -440,7 +485,7 @@ func (s *StateStore) openRecoveredPersistenceMarker(flags int) (*os.File, bool, 
 }
 
 func (s *StateStore) hasRecoveredPersistenceMarker(lock *os.File) (bool, error) {
-	if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
 		return false, err
 	}
 	marker, present, err := s.openRecoveredPersistenceMarker(syscall.O_RDONLY)
@@ -451,7 +496,7 @@ func (s *StateStore) hasRecoveredPersistenceMarker(lock *os.File) (bool, error) 
 }
 
 func (s *StateStore) writeRecoveredPersistenceMarker(lock *os.File) (returnErr error) {
-	if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
 		return err
 	}
 	rootFD := int(s.root.Fd())
@@ -473,7 +518,7 @@ func (s *StateStore) writeRecoveredPersistenceMarker(lock *os.File) (returnErr e
 		if err := s.syncFile(int(marker.Fd())); err != nil {
 			return fmt.Errorf("sync recovered persistence evidence: %w", err)
 		}
-		if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+		if err := s.authenticateWriteAuthority(lock); err != nil {
 			return err
 		}
 		return s.syncDirectory(rootFD)
@@ -508,7 +553,7 @@ func (s *StateStore) writeRecoveredPersistenceMarker(lock *os.File) (returnErr e
 	}
 	fd = -1
 	markerReady = true
-	if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
 		return err
 	}
 	if err := s.syncDirectory(rootFD); err != nil {
@@ -518,7 +563,7 @@ func (s *StateStore) writeRecoveredPersistenceMarker(lock *os.File) (returnErr e
 }
 
 func (s *StateStore) clearRecoveredPersistenceMarker(lock *os.File) error {
-	if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
 		return err
 	}
 	held, present, err := s.openRecoveredPersistenceMarker(syscall.O_RDONLY)
@@ -533,7 +578,7 @@ func (s *StateStore) clearRecoveredPersistenceMarker(lock *os.File) error {
 	if err != nil {
 		return fmt.Errorf("stat recovered persistence evidence: %w", err)
 	}
-	if err := s.authenticateRecoveredPersistenceAuthority(lock); err != nil {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
 		return err
 	}
 	current, present, err := s.openRecoveredPersistenceMarker(syscall.O_RDONLY)
@@ -647,7 +692,7 @@ func authenticateStateFile(fd int, mode os.FileMode) error {
 	return nil
 }
 
-func (s *StateStore) replaceCanonical(payload []byte) (returnErr error) {
+func (s *StateStore) replaceCanonicalObserved(payload []byte, install *canonicalInstall) error {
 	name, err := randomStateTemporaryName()
 	if err != nil {
 		return err
@@ -689,9 +734,16 @@ func (s *StateStore) replaceCanonical(payload []byte) (returnErr error) {
 		}
 	}
 	if err := s.rename(rootFD, name, rootFD, stateFileName); err != nil {
+		if install != nil {
+			_, current, readErr := s.readCanonical()
+			install.renamed = readErr == nil && bytes.Equal(current, payload)
+		}
 		return fmt.Errorf("replace canonical state: %w", err)
 	}
 	temporaryExists = false
+	if install != nil {
+		install.renamed = true
+	}
 	if s.faults.afterRename != nil {
 		if err := s.faults.afterRename(); err != nil {
 			return err
@@ -700,12 +752,206 @@ func (s *StateStore) replaceCanonical(payload []byte) (returnErr error) {
 	if err := s.syncDirectory(rootFD); err != nil {
 		return fmt.Errorf("sync state directory: %w", err)
 	}
+	if install != nil {
+		install.directorySynced = true
+	}
 	if s.faults.afterDirSync != nil {
 		if err := s.faults.afterDirSync(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// MutationJournal contains only authority, request and generation evidence.
+type MutationJournal struct {
+	Version        int                  `json:"version"`
+	Authority      string               `json:"authority"`
+	ShellID        string               `json:"shell_id,omitempty"`
+	OperationID    string               `json:"operation_id"`
+	Kind           WorkflowMutationKind `json:"kind"`
+	Request        string               `json:"request_fingerprint"`
+	Start          string               `json:"starting_fingerprint"`
+	Revision       uint64               `json:"starting_revision"`
+	BaseOID        string               `json:"base_oid"`
+	TargetOID      string               `json:"target_oid"`
+	Create         bool                 `json:"create"`
+	Authentication string               `json:"authentication"`
+}
+
+func (j MutationJournal) valid() bool {
+	return j.Version == 1 && validStateToken(j.OperationID) &&
+		((j.Authority == "shell" && validStateToken(j.ShellID)) || (j.Authority == "command" && j.ShellID == "")) &&
+		(j.Kind == MutationCheckout || (j.Kind == MutationResetHard && !j.Create && j.BaseOID == j.TargetOID)) &&
+		validJournalFingerprint(j.Request) && validJournalFingerprint(j.Start) && validJournalFingerprint(j.Authentication) &&
+		j.Revision != 0 && j.Revision != ^uint64(0) && stateOIDRE.MatchString(j.BaseOID) && stateOIDRE.MatchString(j.TargetOID)
+}
+
+func validJournalFingerprint(encoded string) bool {
+	_, err := decodeFingerprint(encoded, false)
+	return err == nil
+}
+
+func (s *StateStore) openMutationJournal() (*os.File, error) {
+	fd, err := stateOpenat(int(s.root.Fd()), mutationJournalName,
+		syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, ErrStateStoreAuthentication
+	}
+	file := os.NewFile(uintptr(fd), mutationJournalName)
+	if err := authenticateStateFile(fd, 0o600); err != nil {
+		_ = file.Close()
+		return nil, ErrStateStoreAuthentication
+	}
+	return file, nil
+}
+
+func (s *StateStore) authenticateMutationBinding(lock, file *os.File) error {
+	if err := s.authenticateWriteAuthority(lock); err != nil {
+		return err
+	}
+	current, err := s.openMutationJournal()
+	if err != nil || current == nil {
+		return ErrStateStoreAuthentication
+	}
+	defer func() { _ = current.Close() }()
+	old, err := file.Stat()
+	if err != nil {
+		return ErrStateStoreAuthentication
+	}
+	now, err := current.Stat()
+	if err != nil || !os.SameFile(old, now) {
+		return ErrStateStoreAuthentication
+	}
+	return nil
+}
+
+func (s *StateStore) mutationAuthentication(lock, file *os.File, j MutationJournal, key []byte) (string, error) {
+	var stat, lockStat syscall.Stat_t
+	if err := syscall.Fstat(int(file.Fd()), &stat); err != nil || stat.Nlink != 1 {
+		return "", ErrStateStoreAuthentication
+	}
+	if err := syscall.Fstat(int(lock.Fd()), &lockStat); err != nil {
+		return "", ErrStateStoreAuthentication
+	}
+	j.Authentication = ""
+	wire, err := json.Marshal(j)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = fmt.Fprintf(mac, "zsh-pro/worktree-operation/v1:%d:%d:%d:%d:%d:%d:",
+		s.identity.dev, s.identity.ino, lockStat.Dev, lockStat.Ino, stat.Dev, stat.Ino)
+	_, _ = mac.Write(wire)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (s *StateStore) readMutationJournal(lock, file *os.File, key []byte) (MutationJournal, error) {
+	if err := s.authenticateMutationBinding(lock, file); err != nil {
+		return MutationJournal{}, err
+	}
+	var j MutationJournal
+	payload, err := io.ReadAll(io.NewSectionReader(file, 0, maxMutationJournalBytes+1))
+	if err != nil || len(payload) > maxMutationJournalBytes || json.Unmarshal(payload, &j) != nil || !j.valid() {
+		return MutationJournal{}, ErrStateStoreCorrupt
+	}
+	canonical, err := json.Marshal(j)
+	if err != nil || !bytes.Equal(canonical, payload) {
+		return MutationJournal{}, ErrStateStoreCorrupt
+	}
+	want, err := s.mutationAuthentication(lock, file, j, key)
+	if err != nil || !hmac.Equal([]byte(want), []byte(j.Authentication)) {
+		return MutationJournal{}, ErrStateStoreAuthentication
+	}
+	return j, s.authenticateMutationBinding(lock, file)
+}
+
+func (s *StateStore) createMutationJournal(ctx context.Context, lock *os.File, j *MutationJournal, key []byte) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.faults.beforeJournal != nil {
+		if err := s.faults.beforeJournal(); err != nil {
+			return nil, err
+		}
+	}
+	name, err := randomStateTemporaryName()
+	if err != nil {
+		return nil, err
+	}
+	rootFD := int(s.root.Fd())
+	fd, err := stateOpenat(rootFD, name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), name)
+	installed := false
+	defer func() {
+		if !installed {
+			_ = file.Close()
+			_ = stateUnlinkat(rootFD, name, 0)
+		}
+	}()
+	if err := syscall.Fchmod(fd, 0o600); err != nil {
+		return nil, err
+	}
+	j.Authentication, err = s.mutationAuthentication(lock, file, *j, key)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(j)
+	if err != nil || !j.valid() || len(payload) > maxMutationJournalBytes {
+		return nil, ErrStateStoreCorrupt
+	}
+	if err := s.writeAll(fd, payload); err != nil {
+		return nil, err
+	}
+	if err := s.syncFile(fd); err != nil {
+		return nil, err
+	}
+	if err := s.authenticateWriteAuthority(lock); err != nil {
+		return nil, err
+	}
+	current, err := s.openMutationJournal()
+	if current != nil {
+		_ = current.Close()
+	}
+	if err != nil || current != nil {
+		return nil, ErrStateStoreAuthentication
+	}
+	if err := stateInstallExclusive(rootFD, name, mutationJournalName); err != nil {
+		return nil, err
+	}
+	installed = true
+	if err := s.authenticateMutationBinding(lock, file); err != nil {
+		return file, err
+	}
+	return file, s.syncDirectory(rootFD)
+}
+
+func (s *StateStore) clearMutationJournal(lock, file *os.File, j MutationJournal, key []byte) error {
+	if s.faults.beforeJournalClear != nil {
+		if err := s.faults.beforeJournalClear(); err != nil {
+			return err
+		}
+	}
+	current, err := s.readMutationJournal(lock, file, key)
+	if err != nil || current != j {
+		return ErrStateStoreAuthentication
+	}
+	rootFD := int(s.root.Fd())
+	if err := stateUnlinkat(rootFD, mutationJournalName, 0); err != nil {
+		return err
+	}
+	if s.faults.afterJournalUnlink != nil {
+		if err := s.faults.afterJournalUnlink(); err != nil {
+			return err
+		}
+	}
+	return s.syncDirectory(rootFD)
 }
 
 func randomStateTemporaryName() (string, error) {
@@ -847,7 +1093,43 @@ func stateUnlinkat(fd int, path string, flags int) error {
 	return nil
 }
 
+func stateInstallExclusive(root int, temporary, fixed string) error {
+	// Linux renameat2 RENAME_NOREPLACE and Darwin renameatx_np
+	// RENAME_EXCL differ in syscall number and flag value.
+	if runtime.GOOS == "darwin" {
+		return stateRename(root, temporary, root, fixed, 488, 4)
+	}
+	switch runtime.GOARCH {
+	case "amd64":
+		return stateRename(root, temporary, root, fixed, 316, 1)
+	case "arm64", "riscv64", "loong64":
+		return stateRename(root, temporary, root, fixed, 276, 1)
+	case "386":
+		return stateRename(root, temporary, root, fixed, 353, 1)
+	case "arm":
+		return stateRename(root, temporary, root, fixed, 382, 1)
+	case "ppc64", "ppc64le":
+		return stateRename(root, temporary, root, fixed, 357, 1)
+	case "s390x":
+		return stateRename(root, temporary, root, fixed, 347, 1)
+	case "mips", "mipsle":
+		return stateRename(root, temporary, root, fixed, 4351, 1)
+	case "mips64", "mips64le":
+		return stateRename(root, temporary, root, fixed, 5311, 1)
+	default:
+		return syscall.ENOSYS
+	}
+}
+
 func stateRenameat(oldFD int, oldPath string, newFD int, newPath string) error {
+	_, _, number, supported := stateAtSyscallNumbers()
+	if !supported {
+		return syscall.ENOSYS
+	}
+	return stateRename(oldFD, oldPath, newFD, newPath, number, 0)
+}
+
+func stateRename(oldFD int, oldPath string, newFD int, newPath string, number, flags uintptr) error {
 	oldPointer, err := syscall.BytePtrFromString(oldPath)
 	if err != nil {
 		return err
@@ -856,11 +1138,7 @@ func stateRenameat(oldFD int, oldPath string, newFD int, newPath string) error {
 	if err != nil {
 		return err
 	}
-	_, _, number, supported := stateAtSyscallNumbers()
-	if !supported {
-		return syscall.ENOSYS
-	}
-	_, _, callErr := syscall.Syscall6(number, uintptr(oldFD), uintptr(unsafe.Pointer(oldPointer)), uintptr(newFD), uintptr(unsafe.Pointer(newPointer)), 0, 0)
+	_, _, callErr := syscall.Syscall6(number, uintptr(oldFD), uintptr(unsafe.Pointer(oldPointer)), uintptr(newFD), uintptr(unsafe.Pointer(newPointer)), flags, 0)
 	if callErr != 0 {
 		return callErr
 	}

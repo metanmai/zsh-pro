@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -15,6 +16,7 @@ import (
 
 	"zsh-pro/core/activate"
 	"zsh-pro/core/model"
+	"zsh-pro/core/store"
 )
 
 var (
@@ -37,6 +39,8 @@ type Repository interface {
 	ResolveWorktreeRevision(context.Context, string) (string, error)
 	ReadWorktreeRevision(context.Context, string) (model.CommittedWorktree, error)
 	CreateFrom(context.Context, string, string) error
+	CreateFromForMutation(context.Context, string, string, ...string) (store.RefMutationOutcome, error)
+	ObserveWorkflowMutationRef(context.Context, string, string, ...string) (store.RefMutationOutcome, error)
 	CommitWorktree(context.Context, string, string, model.CommittedWorktree, string) (model.WorktreeCommitResult, error)
 }
 
@@ -189,65 +193,309 @@ func (s *Service) Branch(ctx context.Context, branch string) error {
 }
 
 func (s *Service) Checkout(ctx context.Context, branch string, create bool) error {
-	if err := s.availableWorkflow(); err != nil {
-		return err
-	}
-	if !validStateBranch(branch) {
-		return errors.New("worktree branch is invalid")
-	}
-	return s.store.WithTransaction(ctx, func(state *State) error {
-		if !state.Materialized {
-			return ErrWorktreeUnmaterialized
-		}
-		changes, err := workflowChanges(*state)
-		if err != nil {
-			return err
-		}
-		if len(changes) != 0 {
-			return ErrWorktreeDirty
-		}
-		for _, shell := range state.Shells {
-			if shell.Conflict != nil || len(shell.UnpublishedDelta) != 0 || shell.Pending.Kind != PendingNone {
-				return ErrConflictRequiresResolution
-			}
-		}
-		if err := s.repairPublishedState(ctx, state); err != nil {
-			return err
-		}
-		if create {
-			if err := s.repo.CreateFrom(ctx, branch, state.BaseOID); err != nil {
-				return err
-			}
-		}
-		targetOID, err := s.repo.ResolveWorktreeRevision(ctx, branch)
-		if err != nil {
-			return err
-		}
-		if !stateOIDRE.MatchString(targetOID) {
-			return ErrRecoveryRequired
-		}
-		target, err := s.repo.ReadWorktreeRevision(ctx, targetOID)
-		if err != nil || validateCommitted(target) != nil {
-			return ErrRecoveryRequired
-		}
-		return s.replaceWorkflowGeneration(state, branch, targetOID, target, "checkout")
-	})
+	_, err := s.workflowMutation(ctx, WorkflowMutationRequest{Kind: MutationCheckout, Branch: branch, Create: create}, true, false)
+	return err
 }
 
 func (s *Service) ResetHard(ctx context.Context) error {
+	_, err := s.workflowMutation(ctx, WorkflowMutationRequest{Kind: MutationResetHard}, true, false)
+	return err
+}
+
+func (s *Service) ExecuteWorkflowMutation(ctx context.Context, request WorkflowMutationRequest) (WorkflowMutationResult, error) {
+	return s.workflowMutation(ctx, request, false, false)
+}
+
+func (s *Service) RecoverWorkflowMutation(ctx context.Context, request WorkflowMutationRequest) (WorkflowMutationResult, error) {
+	return s.workflowMutation(ctx, request, false, true)
+}
+
+func (s *Service) workflowMutation(ctx context.Context, request WorkflowMutationRequest, command, recoveryOnly bool) (WorkflowMutationResult, error) {
+	var result WorkflowMutationResult
 	if err := s.availableWorkflow(); err != nil {
-		return err
+		return result, err
 	}
-	return s.store.WithTransaction(ctx, func(state *State) error {
+	authority := "shell"
+	if command {
+		authority = "command"
+	} else if err := validatePrivateRequest(request.OperationID, request.Credential); err != nil {
+		return result, err
+	}
+	switch request.Kind {
+	case MutationCheckout:
+		if !validStateBranch(request.Branch) {
+			return result, errors.New("worktree branch is invalid")
+		}
+	case MutationResetHard:
+		if request.Branch != "" || request.Create {
+			return result, errors.New("worktree reset request is invalid")
+		}
+	default:
+		return result, errors.New("worktree mutation kind is invalid")
+	}
+	fingerprint, err := fingerprintParts("workflow-mutation", request.Kind, request.Branch, request.Create)
+	if err != nil {
+		return result, err
+	}
+	requestHash := hex.EncodeToString(fingerprint[:])
+	err = s.store.withStateLock(ctx, func(lock *os.File) error {
+		state, previous, pending, err := s.store.loadTransaction(lock)
+		if err != nil {
+			return err
+		}
+		if !command {
+			if _, err := authorizeShell(state, request.Credential); err != nil {
+				return err
+			}
+		}
 		if !state.Materialized {
 			return ErrWorktreeUnmaterialized
 		}
-		target, err := s.repo.ReadWorktreeRevision(ctx, state.BaseOID)
-		if err != nil || validateCommitted(target) != nil {
+		// The command journal derives authority from the private descriptor
+		// root. Shell journals additionally authenticate with the bearer.
+		key, _ := request.Credential.Capability.Bytes()
+		file, err := s.store.openMutationJournal()
+		if err != nil {
+			result.RecoveryRequired = true
 			return ErrRecoveryRequired
 		}
-		return s.replaceWorkflowGeneration(state, state.Branch, state.BaseOID, target, "reset")
+		var journal MutationJournal
+		if file != nil {
+			defer func() { _ = file.Close() }()
+			result.RecoveryRequired = true
+			journal, err = s.store.readMutationJournal(lock, file, key[:])
+			if err != nil || journal.Authority != authority || journal.ShellID != request.Credential.ShellID ||
+				journal.Request != requestHash || journal.Kind != request.Kind || journal.Create != request.Create ||
+				(!command && journal.OperationID != request.OperationID) {
+				return ErrRecoveryRequired
+			}
+		}
+
+		start := sha256.Sum256(previous)
+		startHash := hex.EncodeToString(start[:])
+		branch := request.Branch
+		if request.Kind == MutationResetHard {
+			branch = state.Branch
+		}
+		receipt, received := receiptFor(state, request.Credential.ShellID, request.OperationID)
+		if received {
+			if receipt.Kind != ReceiptMutation || receipt.RequestFingerprint != fingerprint || receipt.Mutation.Kind != request.Kind {
+				return ErrOperationReplay
+			}
+			result.Committed, result.Revision = true, receipt.Mutation.Revision
+			if file == nil {
+				// An unlink may have been observed before its directory sync.
+				err := s.store.syncDirectory(int(s.store.root.Fd()))
+				result.RecoveryRequired = err != nil
+				return err
+			}
+		}
+		if file == nil && recoveryOnly {
+			return nil
+		}
+		if file == nil {
+			baseOID := state.BaseOID
+			targetOID, err := s.prepareMutation(ctx, &state, request)
+			if err != nil {
+				return err
+			}
+			target, err := s.readMutationTarget(ctx, targetOID)
+			if err != nil {
+				return err
+			}
+			if command {
+				request.OperationID, err = randomStateTemporaryName()
+				if err != nil {
+					return err
+				}
+				request.OperationID = strings.TrimPrefix(request.OperationID, stateTemporaryPrefix)
+			}
+			journal = MutationJournal{Version: 1, Authority: authority, ShellID: request.Credential.ShellID,
+				OperationID: request.OperationID, Kind: request.Kind, Request: requestHash, Start: startHash,
+				Revision: state.HeadRevision, BaseOID: baseOID, TargetOID: targetOID, Create: request.Create}
+			file, err = s.store.createMutationJournal(ctx, lock, &journal, key[:])
+			if file != nil {
+				defer func() { _ = file.Close() }()
+				result.RecoveryRequired = true
+			}
+			if err != nil {
+				return err
+			}
+			return s.finishWorkflowMutation(ctx, lock, file, key[:], journal, &state, previous, pending, branch, target, fingerprint, false, &result)
+		}
+
+		initial := journal.Start == startHash && journal.Revision == state.HeadRevision && journal.BaseOID == state.BaseOID
+		if received && (state.HeadRevision != result.Revision || state.BaseOID != journal.TargetOID || state.Branch != branch ||
+			!revisionFollows(journal.Revision, result.Revision)) {
+			return ErrRecoveryRequired
+		}
+		if !received && !initial {
+			if !command || state.Branch != branch || state.BaseOID != journal.TargetOID ||
+				!revisionFollows(journal.Revision, state.HeadRevision) ||
+				!equalLiveStates(state.Shared, state.Committed.Projection.States) {
+				return ErrRecoveryRequired
+			}
+			result.Committed, result.Revision = true, state.HeadRevision
+			received = true
+		}
+		var target model.CommittedWorktree
+		if journal.Create && !received {
+			outcome, err := s.repo.ObserveWorkflowMutationRef(ctx, branch, journal.TargetOID, journal.Authentication)
+			if outcome.Exact {
+				result.Committed, result.Revision = true, journal.Revision
+			}
+			if err != nil || (outcome.Present && !outcome.Durable) {
+				return ErrRecoveryRequired
+			}
+		}
+		if !received {
+			target, err = s.readMutationTarget(ctx, journal.TargetOID)
+			if err != nil {
+				return err
+			}
+		}
+		// Prove a previous journal sync before resuming a missing effect.
+		if err := s.store.syncFile(int(file.Fd())); err != nil {
+			return err
+		}
+		if err := s.store.syncDirectory(int(s.store.root.Fd())); err != nil {
+			return err
+		}
+		return s.finishWorkflowMutation(ctx, lock, file, key[:], journal, &state, previous, pending, branch, target, fingerprint, received, &result)
 	})
+	if result.RecoveryRequired {
+		return result, ErrRecoveryRequired
+	}
+	return result, err
+}
+
+func revisionFollows(start, observed uint64) bool {
+	return observed == start || observed == start+1
+}
+
+func (s *Service) prepareMutation(ctx context.Context, state *State, request WorkflowMutationRequest) (string, error) {
+	if request.Kind == MutationResetHard {
+		return state.BaseOID, nil
+	}
+	changes, err := workflowChanges(*state)
+	if err != nil {
+		return "", err
+	}
+	if len(changes) != 0 {
+		return "", ErrWorktreeDirty
+	}
+	for _, shell := range state.Shells {
+		if shell.Conflict != nil || len(shell.UnpublishedDelta) != 0 || shell.Pending.Kind != PendingNone {
+			return "", ErrConflictRequiresResolution
+		}
+	}
+	if err := s.repairPublishedState(ctx, state); err != nil {
+		return "", err
+	}
+	if !request.Create {
+		return s.repo.ResolveWorktreeRevision(ctx, request.Branch)
+	}
+	observed, err := s.repo.ObserveWorkflowMutationRef(ctx, request.Branch, state.BaseOID)
+	if err != nil {
+		return "", err
+	}
+	if observed.Present {
+		return "", store.ErrProfileExists
+	}
+	return state.BaseOID, nil
+}
+
+func (s *Service) readMutationTarget(ctx context.Context, oid string) (model.CommittedWorktree, error) {
+	if !stateOIDRE.MatchString(oid) {
+		return model.CommittedWorktree{}, ErrRecoveryRequired
+	}
+	document, err := s.repo.ReadWorktreeRevision(ctx, oid)
+	if err != nil || validateCommitted(document) != nil {
+		return model.CommittedWorktree{}, ErrRecoveryRequired
+	}
+	return document, nil
+}
+
+func (s *Service) finishWorkflowMutation(ctx context.Context, lock, file *os.File, key []byte, journal MutationJournal,
+	state *State, previous []byte, pending bool, branch string, target model.CommittedWorktree, fingerprint SnapshotFingerprint,
+	received bool, result *WorkflowMutationResult) error {
+	verified, err := s.store.readMutationJournal(lock, file, key)
+	if err != nil || verified != journal {
+		return ErrRecoveryRequired
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if journal.Create {
+		outcome, err := s.repo.ObserveWorkflowMutationRef(ctx, branch, journal.TargetOID, journal.Authentication)
+		if outcome.Exact && !received {
+			result.Committed, result.Revision = true, state.HeadRevision
+		}
+		if err != nil || (outcome.Present && !outcome.Durable) || (received && !outcome.Durable) {
+			return ErrRecoveryRequired
+		}
+		if !outcome.Present {
+			outcome, err = s.repo.CreateFromForMutation(ctx, branch, journal.TargetOID, journal.Authentication)
+			if outcome.Exact {
+				result.Committed, result.Revision = true, state.HeadRevision
+			}
+			if err != nil || !outcome.Durable {
+				return ErrRecoveryRequired
+			}
+		}
+	} else if journal.Kind == MutationCheckout && !received {
+		observed, err := s.repo.ResolveWorktreeRevision(ctx, branch)
+		if err != nil || observed != journal.TargetOID {
+			return ErrRecoveryRequired
+		}
+	}
+	if !received {
+		operation := "checkout"
+		if journal.Kind == MutationResetHard {
+			operation = "reset"
+		}
+		if err := s.replaceWorkflowGeneration(state, branch, journal.TargetOID, target, operation); err != nil {
+			return err
+		}
+		if journal.Authority == "shell" {
+			appendReceipt(state, OperationReceipt{ShellID: journal.ShellID, OperationID: journal.OperationID,
+				Kind: ReceiptMutation, RequestFingerprint: fingerprint,
+				Mutation: &MutationReceipt{Kind: journal.Kind, Revision: state.HeadRevision}})
+		}
+		install := canonicalInstall{}
+		err := s.store.installTransaction(ctx, lock, *state, previous, pending, &install)
+		if install.renamed || err == nil {
+			result.Committed, result.Revision = true, state.HeadRevision
+		}
+		if err != nil {
+			return err
+		}
+		if install.renamed && !install.directorySynced {
+			return ErrRecoveryRequired
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if journal.Create {
+		outcome, err := s.repo.ObserveWorkflowMutationRef(ctx, branch, journal.TargetOID, journal.Authentication)
+		if err != nil || !outcome.Durable {
+			return ErrRecoveryRequired
+		}
+	} else if journal.Kind == MutationCheckout {
+		observed, err := s.repo.ResolveWorktreeRevision(ctx, branch)
+		if err != nil || observed != journal.TargetOID {
+			return ErrRecoveryRequired
+		}
+	}
+	if err := s.store.clearMutationJournal(lock, file, journal, key); err != nil {
+		return err
+	}
+	result.RecoveryRequired = false
+	if s.store.faults.afterMutationComplete != nil {
+		return s.store.faults.afterMutationComplete()
+	}
+	return nil
 }
 
 func (s *Service) SetAutoApplyDefault(ctx context.Context, enabled bool) error {

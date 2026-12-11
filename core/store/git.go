@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,6 +235,13 @@ func validateGitArgv(args []string) error {
 	}
 
 	switch args[0] {
+	case "-c":
+		return validateWorkflowRefUpdate(args)
+	case "reflog":
+		if len(args) == 5 && args[1] == "show" && args[2] == "-1" &&
+			args[3] == "--format=%H%n%gs" && (validatedHeadRef{name: args[4]}).valid() {
+			return nil
+		}
 	case "version":
 		if len(args) == 1 {
 			return nil
@@ -319,6 +327,33 @@ func validateGitArgv(args []string) error {
 		}
 	}
 	return ErrGitCommand
+}
+
+func validateWorkflowRefUpdate(args []string) error {
+	prefix := []string{"-c", "core.fsync=reference", "-c", "user.name=zsh-pro", "-c", "user.email=zsh-pro@local",
+		"update-ref", "--no-deref"}
+	if len(args) < len(prefix) || !slices.Equal(args[:len(prefix)], prefix) {
+		return ErrGitCommand
+	}
+	args = args[len(prefix):]
+	if len(args) == 6 {
+		if args[0] != "--create-reflog" || args[1] != "-m" {
+			return ErrGitCommand
+		}
+		hash, ok := strings.CutPrefix(args[2], "zsh-pro worktree ")
+		if !ok {
+			return ErrGitCommand
+		}
+		if _, err := mutationRefProof([]string{hash}); err != nil {
+			return err
+		}
+		args = args[3:]
+	}
+	if len(args) != 3 || !(validatedHeadRef{name: args[0]}).valid() ||
+		!validGitObjectID(args[1]) || args[2] != strings.Repeat("0", len(args[1])) {
+		return ErrGitCommand
+	}
+	return nil
 }
 
 func validInitArgv(args []string) error {

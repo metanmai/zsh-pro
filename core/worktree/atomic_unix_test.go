@@ -1123,17 +1123,134 @@ func TestWorktreeSecurityFaultMatrix(t *testing.T) {
 }
 
 func TestMutationOperationJournalDurabilityFaultMatrix(t *testing.T) {
-	h, repository := workflowServiceHarness(t)
-	repository.branches["feature"] = strings.Repeat("b", 40)
-	repository.documents[repository.branches["feature"]] = serviceCommitted("feature")
-	h.store.faults.beforeRename = func() error {
-		info, err := os.Stat(filepath.Join(h.root, "worktree-operation"))
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("authenticated journal before canonical rename: %v, %v", info, err)
-		}
-		return ErrRecoveryRequired
-	}
-	if err := h.service.Checkout(context.Background(), "feature", false); !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("checkout before rename = %v", err)
+	fault := errors.New("lost mutation response")
+	for _, tt := range []struct {
+		stage                        string
+		journal, committed, recovery bool
+	}{
+		{"before-journal", false, false, false},
+		{"journal-write", false, false, false},
+		{"journal-file-sync", false, false, false},
+		{"journal-directory-sync", true, false, true},
+		{"before-canonical-rename", true, false, true},
+		{"canonical-rename-response-loss", true, true, true},
+		{"after-canonical-rename", true, true, true},
+		{"canonical-directory-sync", true, true, true},
+		{"after-canonical-directory-sync", true, true, true},
+		{"before-unlink", true, true, true},
+		{"after-unlink", false, true, true},
+		{"unlink-directory-sync", false, true, true},
+		{"response-loss", false, true, false},
+	} {
+		t.Run(tt.stage, func(t *testing.T) {
+			ctx := context.Background()
+			h, repository := workflowServiceHarness(t)
+			credential := serviceCredential(t, "shell-fault", 'Q')
+			h.attach(t, credential, "attach")
+			branch := "feature-canary"
+			repository.branches[branch] = strings.Repeat("b", 40)
+			repository.documents[repository.branches[branch]] = serviceCommitted("value-canary")
+			request := WorkflowMutationRequest{Credential: credential, OperationID: "checkout-fault", Kind: MutationCheckout, Branch: branch}
+			journalPath := filepath.Join(h.root, mutationJournalName)
+			var stages []string
+			record := func(stage string) error {
+				stages = append(stages, stage)
+				if stage == tt.stage {
+					return fault
+				}
+				return nil
+			}
+			var writes, fileSyncs, dirSyncs int
+			h.store.faults = stateStoreFaults{
+				beforeJournal: func() error { return record("before-journal") },
+				write: func(fd int, b []byte) (int, error) {
+					writes++
+					if writes == 1 && tt.stage == "journal-write" {
+						// Force writeAll to observe a partial write followed by failure.
+						return syscall.Write(fd, b[:len(b)/2])
+					}
+					if writes == 2 && tt.stage == "journal-write" {
+						return 0, record("journal-write")
+					}
+					return syscall.Write(fd, b)
+				},
+				fileSync: func(fd int) error {
+					fileSyncs++
+					if fileSyncs == 1 {
+						if err := record("journal-file-sync"); err != nil {
+							return err
+						}
+					}
+					return syscall.Fsync(fd)
+				},
+				dirSync: func(fd int) error {
+					stage := []string{"journal-directory-sync", "canonical-directory-sync", "unlink-directory-sync"}[dirSyncs]
+					dirSyncs++
+					if err := record(stage); err != nil {
+						return err
+					}
+					return syscall.Fsync(fd)
+				},
+				rename: func(oldRoot int, oldName string, newRoot int, newName string) error {
+					if err := stateRenameat(oldRoot, oldName, newRoot, newName); err != nil {
+						return err
+					}
+					return record("canonical-rename-response-loss")
+				},
+				beforeRename:          func() error { return record("before-canonical-rename") },
+				afterRename:           func() error { return record("after-canonical-rename") },
+				afterDirSync:          func() error { return record("after-canonical-directory-sync") },
+				beforeJournalClear:    func() error { return record("before-unlink") },
+				afterJournalUnlink:    func() error { return record("after-unlink") },
+				afterMutationComplete: func() error { return record("response-loss") },
+			}
+			result, err := h.service.ExecuteWorkflowMutation(ctx, request)
+			if err == nil || result.Committed != tt.committed || result.RecoveryRequired != tt.recovery ||
+				(tt.committed && result.Revision != 2) || (!tt.committed && result.Revision != 0) {
+				t.Fatalf("fault result = %+v, %v", result, err)
+			}
+			if len(stages) == 0 || stages[len(stages)-1] != tt.stage {
+				t.Fatalf("fault stage order = %v, expected stop at %q", stages, tt.stage)
+			}
+			info, statErr := os.Stat(journalPath)
+			if tt.journal {
+				if statErr != nil || info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+					t.Fatalf("journal metadata = %v, %v", info, statErr)
+				}
+				payload, err := os.ReadFile(journalPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, canary := range []string{branch, "value-canary", h.root, strings.Repeat("Q", model.ShellCapabilityBytes), "committed", "recovery_required"} {
+					if bytes.Contains(payload, []byte(canary)) {
+						t.Fatalf("journal disclosed %q", canary)
+					}
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("journal should be absent, stat = %v", statErr)
+			}
+			canonical, err := UnmarshalState(h.bytes(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, present := receiptFor(canonical, credential.ShellID, request.OperationID)
+			if present != tt.committed || (present && (receipt.Mutation.Revision != 2 || canonical.HeadRevision != 2)) {
+				t.Fatalf("canonical receipt = %+v (%v), head = %d", receipt, present, canonical.HeadRevision)
+			}
+			reopened := reopenMutationService(t, h, repository)
+			result, err = reopened.RecoverWorkflowMutation(ctx, request)
+			if !tt.journal && !tt.committed {
+				if err != nil || result != (WorkflowMutationResult{}) {
+					t.Fatalf("recovery began a new operation: %+v, %v", result, err)
+				}
+				result, err = reopened.ExecuteWorkflowMutation(ctx, request)
+			}
+			if err != nil || result != (WorkflowMutationResult{Committed: true, Revision: 2}) {
+				t.Fatalf("recovery = %+v, %v", result, err)
+			}
+			if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("journal after recovery = %v", err)
+			}
+		})
 	}
 }

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"zsh-pro/core/activate"
 	"zsh-pro/core/model"
@@ -291,6 +292,172 @@ func (s *Store) CreateFrom(ctx context.Context, branch, currentBaseOID string) e
 		return err
 	}
 	return nil
+}
+
+// RefMutationOutcome separates direct-ref observations from successful Git
+// completion. Exact requires the expected commit and, when supplied, the
+// journal's reflog entry so an independently created ref cannot be adopted.
+type RefMutationOutcome struct {
+	Present bool
+	Exact   bool
+	Durable bool
+}
+
+// CreateFromForMutation creates a direct branch with an all-zero CAS.
+func (s *Store) CreateFromForMutation(ctx context.Context, branch, oid string, journal ...string) (RefMutationOutcome, error) {
+	if s == nil || !validGitObjectID(oid) {
+		return RefMutationOutcome{}, ErrGitCommand
+	}
+	ref, err := validatedHeadRefForBranch(branch)
+	if err != nil {
+		return RefMutationOutcome{}, err
+	}
+	proof, err := mutationRefProof(journal)
+	if err != nil {
+		return RefMutationOutcome{}, err
+	}
+	typeName, err := s.git.objectType(ctx, oid)
+	if err != nil || typeName != "commit" {
+		return RefMutationOutcome{}, ErrGitCommand
+	}
+	_, present, err := s.git.observeDirectRef(ctx, ref)
+	if err != nil {
+		return RefMutationOutcome{}, err
+	}
+	if present {
+		return RefMutationOutcome{Present: true}, ErrProfileExists
+	}
+
+	args := []string{"-c", "core.fsync=reference", "-c", "user.name=zsh-pro", "-c", "user.email=zsh-pro@local",
+		"update-ref", "--no-deref"}
+	if proof != "" {
+		args = append(args, "--create-reflog", "-m", proof)
+	}
+	args = append(args, ref.name, oid, strings.Repeat("0", len(oid)))
+	_, updateErr := s.git.run(ctx, args...)
+	// Even if the mutating process was killed, read back under a bounded
+	// observation context. Cancellation must not erase an already visible ref.
+	readCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+	}
+	outcome, readErr := s.ObserveWorkflowMutationRef(readCtx, branch, oid, journal...)
+	outcome.Durable = updateErr == nil && readErr == nil && outcome.Exact && (proof == "" || outcome.Durable)
+	if updateErr != nil {
+		return outcome, updateErr
+	}
+	if !outcome.Durable {
+		return outcome, ErrGitCommand
+	}
+	return outcome, nil
+}
+
+// ObserveWorkflowMutationRef authenticates the direct ref and its most
+// recent journal-bound CAS entry without modifying repository state.
+func (s *Store) ObserveWorkflowMutationRef(ctx context.Context, branch, oid string, journal ...string) (RefMutationOutcome, error) {
+	if s == nil || !validGitObjectID(oid) {
+		return RefMutationOutcome{}, ErrGitCommand
+	}
+	ref, err := validatedHeadRefForBranch(branch)
+	if err != nil {
+		return RefMutationOutcome{}, err
+	}
+	proof, err := mutationRefProof(journal)
+	if err != nil {
+		return RefMutationOutcome{}, err
+	}
+	observed, present, err := s.git.observeDirectRef(ctx, ref)
+	outcome := RefMutationOutcome{Present: present}
+	if err != nil || !present || observed != oid {
+		return outcome, err
+	}
+	if proof != "" {
+		entry, err := s.git.run(ctx, "reflog", "show", "-1", "--format=%H%n%gs", ref.name)
+		if err != nil {
+			return outcome, err
+		}
+		if string(entry) != oid+"\n"+proof+"\n" {
+			return outcome, nil
+		}
+	}
+	outcome.Exact = true
+	if proof != "" {
+		if err := s.syncWorkflowMutationRef(ref); err != nil {
+			return outcome, err
+		}
+		// A competing Git command can move the ref while fsync runs.
+		stillObserved, present, err := s.git.observeDirectRef(ctx, ref)
+		if err != nil {
+			return outcome, err
+		}
+		if !present || stillObserved != oid {
+			return RefMutationOutcome{Present: present}, nil
+		}
+		outcome.Durable = true
+	}
+	return outcome, nil
+}
+
+func (s *Store) syncWorkflowMutationRef(ref validatedHeadRef) error {
+	root, err := os.OpenRoot(s.git.repoDir)
+	if err != nil {
+		return ErrGitCommand
+	}
+	defer func() { _ = root.Close() }()
+	refPath := filepath.FromSlash(ref.name)
+	if _, err := root.Lstat(refPath); errors.Is(err, os.ErrNotExist) {
+		refPath = "packed-refs"
+	}
+	for _, name := range []string{refPath, filepath.Join("logs", filepath.FromSlash(ref.name))} {
+		if err := syncWorkflowRefEntry(root, name, false); err != nil {
+			return err
+		}
+		for directory := filepath.Dir(name); ; directory = filepath.Dir(directory) {
+			if err := syncWorkflowRefEntry(root, directory, true); err != nil {
+				return err
+			}
+			if directory == "." {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func syncWorkflowRefEntry(root *os.Root, name string, directory bool) error {
+	before, err := root.Lstat(name)
+	if err != nil || (directory && !before.IsDir()) || (!directory && !before.Mode().IsRegular()) {
+		return ErrGitCommand
+	}
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return ErrGitCommand
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(before, info) || file.Sync() != nil {
+		return ErrGitCommand
+	}
+	current, err := root.Lstat(name)
+	if err != nil || !os.SameFile(info, current) {
+		return ErrGitCommand
+	}
+	return nil
+}
+
+func mutationRefProof(journal []string) (string, error) {
+	if len(journal) == 0 {
+		return "", nil
+	}
+	if len(journal) != 1 || len(journal[0]) != sha256.Size*2 {
+		return "", ErrGitCommand
+	}
+	if _, err := hex.DecodeString(journal[0]); err != nil {
+		return "", ErrGitCommand
+	}
+	return "zsh-pro worktree " + journal[0], nil
 }
 
 // CommitWorktree publishes a complete worktree document by expected-base CAS.

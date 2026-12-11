@@ -508,8 +508,45 @@ func TestEqualLiveStatesIsOrderIndependentAndValueExact(t *testing.T) {
 }
 
 func TestMutationReceiptSchemaIsSemanticNotPredictive(t *testing.T) {
-	field, ok := reflect.TypeOf(OperationReceipt{}).FieldByName("Mutation")
-	if !ok || field.Type.Kind() != reflect.Pointer || field.Type.Elem().NumField() != 2 {
-		t.Fatal("mutation receipt must carry exactly its semantic verb and revision")
+	state := validStateFixture(t)
+	receipt := OperationReceipt{ShellID: "shell-1", OperationID: "mutation-1", Kind: ReceiptMutation,
+		RequestFingerprint: SnapshotFingerprint{1}, Mutation: &MutationReceipt{Kind: MutationCheckout, Revision: 1}}
+	state.OperationReceipts = []OperationReceipt{receipt}
+	raw, err := MarshalState(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := UnmarshalState(raw)
+	if err != nil || !reflect.DeepEqual(roundTrip.OperationReceipts, state.OperationReceipts) {
+		t.Fatalf("receipt round trip = %+v, %v", roundTrip.OperationReceipts, err)
+	}
+	var fields struct {
+		Receipts []struct {
+			Mutation map[string]json.RawMessage `json:"mutation"`
+		} `json:"operation_receipts"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	mutation := fields.Receipts[0].Mutation
+	if len(mutation) != 2 || string(mutation["kind"]) != `"checkout"` || string(mutation["revision"]) != "1" {
+		t.Fatalf("mutation receipt schema = %v", mutation)
+	}
+	mutated := bytes.Replace(raw, []byte(`"kind": "checkout"`), []byte(`"kind": "checkout", "recovery_required": true`), 1)
+	if _, err := UnmarshalState(mutated); err == nil {
+		t.Fatal("accepted a predictive durability field")
+	}
+	for _, invalid := range []OperationReceipt{
+		{ShellID: "shell-1", OperationID: "mutation-1", Kind: ReceiptMutation, Mutation: receipt.Mutation},
+		{ShellID: "shell-1", OperationID: "mutation-1", Kind: ReceiptMutation, RequestFingerprint: SnapshotFingerprint{1}},
+		{ShellID: "shell-1", OperationID: "mutation-1", Kind: ReceiptMutation, RequestFingerprint: SnapshotFingerprint{1},
+			Mutation: &MutationReceipt{Kind: MutationResetHard, Revision: 2}},
+		{ShellID: "shell-1", OperationID: "mutation-1", Kind: ReceiptRelease, RequestFingerprint: SnapshotFingerprint{1},
+			Mutation: receipt.Mutation},
+	} {
+		state.OperationReceipts = []OperationReceipt{invalid}
+		if _, err := MarshalState(state); err == nil {
+			t.Fatal("accepted an invalid mutation receipt")
+		}
 	}
 }

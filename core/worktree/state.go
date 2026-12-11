@@ -68,6 +68,7 @@ const (
 	ReceiptAcknowledge ReceiptKind = "acknowledge"
 	ReceiptResolve     ReceiptKind = "resolve-shared"
 	ReceiptRelease     ReceiptKind = "release"
+	ReceiptMutation    ReceiptKind = "mutation"
 )
 
 type SnapshotFingerprint [32]byte
@@ -117,6 +118,32 @@ type ShellState struct {
 	LastActiveRevision uint64
 }
 
+type WorkflowMutationKind string
+
+const (
+	MutationCheckout  WorkflowMutationKind = "checkout"
+	MutationResetHard WorkflowMutationKind = "reset-hard"
+)
+
+type WorkflowMutationRequest struct {
+	Credential  model.ShellCredential
+	OperationID string
+	Kind        WorkflowMutationKind
+	Branch      string
+	Create      bool
+}
+
+type WorkflowMutationResult struct {
+	Committed        bool
+	RecoveryRequired bool
+	Revision         uint64
+}
+
+type MutationReceipt struct {
+	Kind     WorkflowMutationKind `json:"kind"`
+	Revision uint64               `json:"revision"`
+}
+
 type OperationReceipt struct {
 	ShellID            string
 	OperationID        string
@@ -127,6 +154,7 @@ type OperationReceipt struct {
 	PreparePull        *model.PreparePullResult
 	Acknowledge        *model.AcknowledgeResult
 	Resolve            *model.ResolveSharedResult
+	Mutation           *MutationReceipt
 }
 
 type State struct {
@@ -204,6 +232,7 @@ type operationReceiptDTO struct {
 	PreparePull        *model.PreparePullResult   `json:"prepare_pull"`
 	Acknowledge        *model.AcknowledgeResult   `json:"acknowledge"`
 	Resolve            *model.ResolveSharedResult `json:"resolve"`
+	Mutation           *MutationReceipt           `json:"mutation,omitempty"`
 }
 
 func MarshalState(state State) ([]byte, error) {
@@ -521,6 +550,9 @@ func validateReceipts(state State) error {
 		if counts[receipt.ShellID] > MaxOperationReceiptsPerShell {
 			return errors.New("shell operation receipt limit exceeded")
 		}
+		if receipt.Mutation != nil && receipt.Mutation.Revision > state.HeadRevision {
+			return errors.New("mutation receipt revision exceeds state head")
+		}
 		if err := validateReceiptUnion(receipt); err != nil {
 			return err
 		}
@@ -550,6 +582,9 @@ func validateReceiptUnion(receipt OperationReceipt) error {
 	if receipt.Resolve != nil {
 		count++
 	}
+	if receipt.Mutation != nil {
+		count++
+	}
 	if receipt.Kind == ReceiptRelease && count == 0 {
 		return nil
 	}
@@ -557,6 +592,12 @@ func validateReceiptUnion(receipt OperationReceipt) error {
 		return errors.New("operation receipt has a partial or contradictory result")
 	}
 	switch receipt.Kind {
+	case ReceiptMutation:
+		if receipt.Mutation == nil || receipt.Mutation.Revision == 0 ||
+			(receipt.Mutation.Kind != MutationCheckout && receipt.Mutation.Kind != MutationResetHard) ||
+			receipt.RequestFingerprint == (SnapshotFingerprint{}) {
+			return errors.New("mutation receipt is invalid")
+		}
 	case ReceiptAttach:
 		if receipt.Attach == nil {
 			return errors.New("attach receipt result is missing")
@@ -860,14 +901,22 @@ func fromPendingDTO(dto pendingTransitionDTO) (PendingTransition, error) {
 	return PendingTransition{Kind: dto.Kind, Revision: dto.Revision, Fingerprint: fingerprint, Token: dto.Token, Conflict: cloneIdentityPointer(dto.Conflict), Changes: model.CloneLiveChanges(dto.Changes)}, nil
 }
 func toReceiptDTO(receipt OperationReceipt) operationReceiptDTO {
-	return operationReceiptDTO{ShellID: receipt.ShellID, OperationID: receipt.OperationID, Kind: receipt.Kind, RequestFingerprint: hex.EncodeToString(receipt.RequestFingerprint[:]), Attach: cloneAttachResult(receipt.Attach), Publish: clonePublishResult(receipt.Publish), PreparePull: clonePrepareResult(receipt.PreparePull), Acknowledge: cloneAcknowledgeResult(receipt.Acknowledge), Resolve: cloneResolveResult(receipt.Resolve)}
+	return operationReceiptDTO{ShellID: receipt.ShellID, OperationID: receipt.OperationID, Kind: receipt.Kind, RequestFingerprint: hex.EncodeToString(receipt.RequestFingerprint[:]), Attach: cloneAttachResult(receipt.Attach), Publish: clonePublishResult(receipt.Publish), PreparePull: clonePrepareResult(receipt.PreparePull), Acknowledge: cloneAcknowledgeResult(receipt.Acknowledge), Resolve: cloneResolveResult(receipt.Resolve), Mutation: cloneMutationReceipt(receipt.Mutation)}
 }
 func fromReceiptDTO(dto operationReceiptDTO) (OperationReceipt, error) {
 	fingerprint, err := decodeFingerprint(dto.RequestFingerprint, false)
 	if err != nil {
 		return OperationReceipt{}, err
 	}
-	return OperationReceipt{ShellID: dto.ShellID, OperationID: dto.OperationID, Kind: dto.Kind, RequestFingerprint: fingerprint, Attach: cloneAttachResult(dto.Attach), Publish: clonePublishResult(dto.Publish), PreparePull: clonePrepareResult(dto.PreparePull), Acknowledge: cloneAcknowledgeResult(dto.Acknowledge), Resolve: cloneResolveResult(dto.Resolve)}, nil
+	return OperationReceipt{ShellID: dto.ShellID, OperationID: dto.OperationID, Kind: dto.Kind, RequestFingerprint: fingerprint, Attach: cloneAttachResult(dto.Attach), Publish: clonePublishResult(dto.Publish), PreparePull: clonePrepareResult(dto.PreparePull), Acknowledge: cloneAcknowledgeResult(dto.Acknowledge), Resolve: cloneResolveResult(dto.Resolve), Mutation: cloneMutationReceipt(dto.Mutation)}, nil
+}
+
+func cloneMutationReceipt(receipt *MutationReceipt) *MutationReceipt {
+	if receipt == nil {
+		return nil
+	}
+	copy := *receipt
+	return &copy
 }
 
 func decodeVerifier(encoded string) (model.ShellCapabilityVerifier, error) {
