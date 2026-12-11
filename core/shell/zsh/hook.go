@@ -19,6 +19,8 @@ typeset -g +x ZP_WORKTREE_SHELL_ID ZP_WORKTREE_CAPABILITY
 (( ${+ZP_WORKTREE_RECONCILE_REQUIRED} )) || typeset -g ZP_WORKTREE_RECONCILE_REQUIRED=0
 typeset -g +x ZP_WORKTREE_RECONCILE_REQUIRED
 (( ${+ZP_WORKTREE_OPERATION_SEQUENCE} )) || typeset -g ZP_WORKTREE_OPERATION_SEQUENCE=0
+typeset -g +x ZP_WORKTREE_MUTATION_OPERATION_ID ZP_WORKTREE_MUTATION_VERB ZP_WORKTREE_MUTATION_CREATE
+typeset -g +x ZP_WORKTREE_MUTATION_BRANCH ZP_WORKTREE_MUTATION_FINGERPRINT ZP_WORKTREE_MUTATION_STATUS ZP_WORKTREE_MUTATION_REVISION
 (( ${+ZP_WORKTREE_LAST_ERROR} )) || typeset -g ZP_WORKTREE_LAST_ERROR=''
 (( ${+ZP_WORKTREE_CONFLICT_COUNT} )) || typeset -g ZP_WORKTREE_CONFLICT_COUNT=0
 (( ${+ZP_WORKTREE_AUTO_APPLY_DEFAULT} )) || typeset -g ZP_WORKTREE_AUTO_APPLY_DEFAULT=true
@@ -796,6 +798,7 @@ _zp_worktree_write_frame() {
   case "$operation:$mode" in
     attach:allocate) record_count=3 ;;
     attach:release) record_count=6 ;;
+    attach:mutate|attach:mutation-result) record_count=9 ;;
     attach:commit) record_count=$(( 6 + current_records )) ;;
     publish:*) record_count=$(( 6 + baseline_records + current_records )) ;;
     prepare:*) record_count=$(( 8 + current_records )) ;;
@@ -831,10 +834,15 @@ _zp_worktree_write_frame() {
     _zp_worktree_write_scalar_record 10 "$apply_name" "$deadline" || return $?
     _zp_worktree_write_scalar_record 11 "$reverse_name" "$deadline" || return $?
   fi
+  if [[ "$mode" == mutate || "$mode" == mutation-result ]]; then
+    _zp_worktree_write_scalar_record 12 "$ZP_WORKTREE_MUTATION_VERB" "$deadline" || return $?
+    _zp_worktree_write_scalar_record 13 "$ZP_WORKTREE_MUTATION_CREATE" "$deadline" || return $?
+    _zp_worktree_write_scalar_record 14 "$ZP_WORKTREE_MUTATION_BRANCH" "$deadline" || return $?
+  fi
   if [[ "$operation" == publish ]]; then
     _zp_worktree_write_snapshot_records 31 "$baseline_fields" "$baseline_counts" "$deadline" || return $?
   fi
-  if [[ "$mode" != allocate && "$mode" != release ]]; then
+  if [[ "$operation" != attach || "$mode" == commit ]]; then
     _zp_worktree_write_snapshot_records 32 "$current_fields" "$current_counts" "$deadline" || return $?
   fi
   # The exact final wire record remains 255 0 plus its empty payload line.
@@ -1014,7 +1022,10 @@ _zp_worktree_invoke() {
 				(( ${#captured} <= 2101248 )) || { rc=1; break; }
 				continue
 			fi
-			if _zp_worktree_budget_check "$termination_deadline"; then rc=0; else rc=124; fi
+			if ! _zp_worktree_budget_check "$termination_deadline"; then rc=124
+			elif [[ -n "$line" ]]; then rc=1
+			else rc=0
+			fi
 			break
 		done
 		_zp_worktree_close_transport_fd read_fd
@@ -1057,7 +1068,8 @@ _zp_worktree_valid_hex64() {
 
 _zp_worktree_valid_uint() {
   local value="$1"
-  [[ "$value" == <-> && "$value" != 0 && ( ${#value} == 1 || "$value" != 0* ) ]]
+  [[ "$value" == <-> && "$value" != 0 && ( ${#value} == 1 || "$value" != 0* ) ]] &&
+    { (( ${#value} < 20 )) || { (( ${#value} == 20 )) && [[ "$value" < 18446744073709551616 ]]; }; }
 }
 
 _zp_worktree_refresh_auto_apply() {
@@ -1254,6 +1266,7 @@ _zp_worktree_apply_transition() {
     [[ "${ZP_WORKTREE_REPLY_PROTOCOL-}" == 1 && "${ZP_WORKTREE_REPLY_COMPLETE-}" == 1 ]] || return 1
     revision="${ZP_WORKTREE_REPLY_REVISION-}" token="${ZP_WORKTREE_REPLY_TOKEN-}" fingerprint="${ZP_WORKTREE_REPLY_FINGERPRINT-}"
     _zp_worktree_valid_uint "$revision" && _zp_worktree_valid_uint "$token" && _zp_worktree_valid_hex64 "$fingerprint" || return 1
+    [[ -z "${ZP_WORKTREE_MUTATION_REVISION-}" || "$revision" == "$ZP_WORKTREE_MUTATION_REVISION" ]] || return 1
 		if (( ${+functions[$apply_name]} || ${+functions[$reverse_name]} )); then
       (( ${+functions[$apply_name]} && ${+functions[$reverse_name]} )) || return 1
 			_zp_worktree_install_transition "$apply_name" "$reverse_name" "$old_reverse" || return $?
@@ -1318,6 +1331,7 @@ _zp_worktree_resolve_shared() {
 _zp_worktree_detach() {
 	local mode="${1-exit}" deadline="${2-}" response='' operation_id=''
 	if [[ "$mode" != protected ]]; then
+		[[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || { [[ "$mode" == exit ]]; return $?; }
 		(( ${ZP_WORKTREE_ATTACHED-0} )) || return 0
 		deadline="${ZP_WORKTREE_TRANSITION_DEADLINE-}"
 		[[ -n "$deadline" ]] || _zp_worktree_budget_begin deadline || { [[ "$mode" == exit ]]; return $?; }
@@ -1371,6 +1385,8 @@ _zp_worktree_disable() {
 	unset ZP_WORKTREE_CONFLICT_IDENTITY_NAME ZP_WORKTREE_CONFLICT_TOKEN
 	unset ZP_WORKTREE_AUTO_APPLY_DEFAULT ZP_WORKTREE_AUTO_APPLY_EFFECTIVE
 	unset ZP_WORKTREE_ATTACH_OPERATION_ID ZP_WORKTREE_PREPARE_OPERATION_ID
+	unset ZP_WORKTREE_MUTATION_OPERATION_ID ZP_WORKTREE_MUTATION_VERB ZP_WORKTREE_MUTATION_CREATE
+	unset ZP_WORKTREE_MUTATION_BRANCH ZP_WORKTREE_MUTATION_FINGERPRINT ZP_WORKTREE_MUTATION_STATUS ZP_WORKTREE_MUTATION_REVISION
 	unset ZP_WORKTREE_ACK_OPERATION_ID ZP_WORKTREE_RESOLVE_OPERATION_ID
 	unset ZP_WORKTREE_REPLY_PROTOCOL ZP_WORKTREE_REPLY_REVISION ZP_WORKTREE_REPLY_TOKEN
 	unset ZP_WORKTREE_REPLY_FINGERPRINT ZP_WORKTREE_REPLY_COMPLETE
@@ -1398,6 +1414,10 @@ _zp_worktree_sync() {
 	_zp_worktree_budget_begin ZP_WORKTREE_TRANSITION_DEADLINE || return 1
   typeset -g ZP_WORKTREE_GUARD=1
 	{
+		if [[ -n "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]]; then
+			_zp_worktree_protected_call _zp_worktree_recover_mutation "$ZP_WORKTREE_TRANSITION_DEADLINE"
+			return $?
+		fi
 		_zp_worktree_ensure_attached "$ZP_WORKTREE_TRANSITION_DEADLINE" || return 1
 		if (( ZP_WORKTREE_ATTACHED_NOW )); then
 			(( ZP_WORKTREE_RECONCILE_REQUIRED )) || return 0
@@ -1420,6 +1440,7 @@ _zp_worktree_sync() {
 
 _zp_worktree_precmd() {
 	local ZP_WORKTREE_TRANSITION_DEADLINE=''
+	[[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || return 0
 	(( ZP_WORKTREE_GUARD == 0 )) || return 0
 	_zp_worktree_budget_begin ZP_WORKTREE_TRANSITION_DEADLINE || return 0
   _zp_worktree_publish || :
@@ -1428,17 +1449,105 @@ _zp_worktree_precmd() {
 
 _zp_worktree_line_finish() {
 	local ZP_WORKTREE_TRANSITION_DEADLINE=''
+	[[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || return 0
 	(( ZP_WORKTREE_GUARD == 0 )) || return 0
 	_zp_worktree_budget_begin ZP_WORKTREE_TRANSITION_DEADLINE || return 0
   if _zp_worktree_effective_auto_apply; then _zp_worktree_pull || :; fi
   return 0
 }
 
+_zp_worktree_mutate() {
+	local deadline="$1" verb="$2" create="$3" branch="$4" operation_id='' mutation_reply=''
+	{
+		if [[ "$verb" == checkout ]] && {
+			(( ${#branch} > 255 )) || [[ "$branch" != [A-Za-z0-9]* || "$branch" == *[^A-Za-z0-9._/-]* ||
+				"$branch" == *..* || "$branch" == *//* || "$branch" == */.* ||
+				"$branch" == */ || "$branch" == *. || "$branch" == *.lock ]];
+		}; then
+			_zp_worktree_error "usage: zsh-pro checkout [-b] <branch>"
+			return 2
+		fi
+		if [[ -n "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]]; then
+			if [[ "$ZP_WORKTREE_MUTATION_STATUS" == committed ]]; then
+				_zp_worktree_error "mutation committed; shell reconciliation pending; run zsh-pro sync"
+			else
+				_zp_worktree_error "mutation outcome pending; run zsh-pro sync"
+			fi
+			return 1
+		fi
+		_zp_worktree_ensure_attached "$deadline" || return $?
+		if (( ! ZP_WORKTREE_ATTACHED_NOW )); then _zp_worktree_publish || return $?; fi
+		(( ZP_WORKTREE_CONFLICT_COUNT == 0 )) || return 1
+		_zp_worktree_budget_check "$deadline" || return 124
+		_zp_worktree_next_operation operation_id
+		typeset -g +x ZP_WORKTREE_MUTATION_OPERATION_ID="$operation_id" ZP_WORKTREE_MUTATION_VERB="$verb"
+		typeset -g +x ZP_WORKTREE_MUTATION_CREATE="$create" ZP_WORKTREE_MUTATION_BRANCH="$branch"
+		typeset -g +x ZP_WORKTREE_MUTATION_FINGERPRINT="$verb:$create:$branch" ZP_WORKTREE_MUTATION_STATUS=pending ZP_WORKTREE_MUTATION_REVISION=''
+		_zp_worktree_invoke attach mutation_reply mutate "$operation_id" '' '' '' '' '' '' '' '' '' '' "$deadline" || mutation_reply=''
+		_zp_worktree_recover_mutation "$deadline" "$mutation_reply"
+	} always {
+		mutation_reply='' operation_id='' branch='' verb='' create=''
+	}
+}
+
+_zp_worktree_recover_mutation() {
+	local deadline="$1" result_reply="${2-}" committed recovery revision
+	local -a fields
+	local pending_message="mutation outcome pending; run zsh-pro sync"
+	local committed_message="mutation committed; shell reconciliation pending; run zsh-pro sync"
+	{
+		if [[ "$ZP_WORKTREE_MUTATION_STATUS" == committed ]]; then pending_message="$committed_message"; fi
+		[[ "$ZP_WORKTREE_MUTATION_FINGERPRINT" == "$ZP_WORKTREE_MUTATION_VERB:$ZP_WORKTREE_MUTATION_CREATE:$ZP_WORKTREE_MUTATION_BRANCH" ]] ||
+			{ _zp_worktree_error "$pending_message"; return 1; }
+		if (( $# == 1 )); then
+			_zp_worktree_invoke attach result_reply mutation-result "$ZP_WORKTREE_MUTATION_OPERATION_ID" '' '' '' '' '' '' '' '' '' '' "$deadline" ||
+				{ _zp_worktree_error "$pending_message"; return 1; }
+		fi
+		fields=("${(@s: :)result_reply}")
+		committed="${fields[3]-}" recovery="${fields[4]-}" revision="${fields[5]-}"
+		if (( ${#fields} != 5 )) || [[ "$result_reply" != "ZPWM 1 $committed $recovery $revision" ]] ||
+			[[ "$committed" != [01] || "$recovery" != [01] ]] ||
+			{ [[ "$committed" == 0 ]] && [[ "$revision" != 0 ]]; } ||
+			{ [[ "$committed" == 1 ]] && ! _zp_worktree_valid_uint "$revision"; }; then
+			_zp_worktree_error "$pending_message"
+			return 1
+		fi
+		if [[ "$ZP_WORKTREE_MUTATION_STATUS" == committed && ( "$committed" != 1 || "$revision" != "$ZP_WORKTREE_MUTATION_REVISION" ) ]] ||
+			[[ "$recovery" == 1 ]]; then
+			_zp_worktree_error "$pending_message"
+			return 1
+		fi
+		if [[ "$committed" == 1 ]]; then
+			typeset -g +x ZP_WORKTREE_MUTATION_STATUS=committed ZP_WORKTREE_MUTATION_REVISION="$revision"
+			if ! _zp_worktree_pull_impl "$deadline" || [[ "$ZP_WORKTREE_APPLIED_REVISION" != "$revision" ]]; then
+				_zp_worktree_error "$committed_message"
+				return 1
+			fi
+		fi
+		unset ZP_WORKTREE_MUTATION_OPERATION_ID ZP_WORKTREE_MUTATION_VERB ZP_WORKTREE_MUTATION_CREATE
+		unset ZP_WORKTREE_MUTATION_BRANCH ZP_WORKTREE_MUTATION_FINGERPRINT ZP_WORKTREE_MUTATION_STATUS ZP_WORKTREE_MUTATION_REVISION
+		if [[ "$committed" == 0 ]]; then
+			_zp_worktree_error "mutation not committed"
+			return 1
+		fi
+		typeset -g ZP_WORKTREE_LAST_ERROR=''
+		_zp_runtime_ok
+	} always {
+		result_reply='' fields=() committed='' recovery='' revision=''
+	}
+}
+
 zsh-pro() {
 	# Exact explicit resolution form: zsh-pro sync --resolve shared
 	local verb="${1-}" rc=0 status_output='' ZP_WORKTREE_TRANSITION_DEADLINE='' ZP_WORKTREE_SKIP_UNCHANGED_PUBLISH=1 _zp_worktree_dispatcher_marker=1
   case "$verb:$#" in
-    sync:1) _zp_worktree_sync ; return $? ;;
+    sync:1)
+      _zp_worktree_sync || rc=$?
+      if (( rc != 0 )) && [[ "$ZP_WORKTREE_LAST_ERROR" == 'mutation '* ]]; then
+        _zp_runtime_error "$rc" "$ZP_WORKTREE_LAST_ERROR"
+      fi
+      return "$rc"
+      ;;
     sync:3)
       if [[ "$2" == --resolve && "$3" == shared ]]; then _zp_worktree_sync resolve; return $?; fi
       _zp_worktree_error "usage: zsh-pro sync [--resolve shared]"
@@ -1478,14 +1587,18 @@ zsh-pro() {
 				*) _zp_worktree_error "invalid worktree mutation syntax"; return 2 ;;
 			esac
 			_zp_worktree_budget_begin ZP_WORKTREE_TRANSITION_DEADLINE || return 1
-			_zp_worktree_ensure_attached || return $?
-			if (( ! ZP_WORKTREE_ATTACHED_NOW )); then _zp_worktree_publish || return $?; fi
-      (( ZP_WORKTREE_CONFLICT_COUNT == 0 )) || return 1
-			ZSHPRO_SHELL_ID="$ZP_WORKTREE_SHELL_ID" command zsh-pro "$@"
+			case "$verb:$#" in
+				checkout:2) _zp_worktree_protected_call _zp_worktree_mutate "$ZP_WORKTREE_TRANSITION_DEADLINE" checkout 0 "$2" ;;
+				checkout:3) _zp_worktree_protected_call _zp_worktree_mutate "$ZP_WORKTREE_TRANSITION_DEADLINE" checkout 1 "$3" ;;
+				reset:2) _zp_worktree_protected_call _zp_worktree_mutate "$ZP_WORKTREE_TRANSITION_DEADLINE" reset-hard 0 '' ;;
+			esac
 			rc=$?
-			(( rc == 0 )) || return "$rc"
-			_zp_worktree_pull || return $?
-			return 0
+			if (( rc != 0 )) && [[ "$ZP_WORKTREE_LAST_ERROR" == 'mutation '* ]]; then
+				_zp_runtime_error "$rc" "$ZP_WORKTREE_LAST_ERROR"
+			elif (( rc == 2 )); then
+				_zp_runtime_error "$rc" "$ZP_WORKTREE_LAST_ERROR"
+			fi
+			return "$rc"
       ;;
     *)
       _zp_worktree_ensure_attached || :
@@ -1528,7 +1641,7 @@ activate() {
 			if _zp_switch "$name"; then _zp_runtime_ok; fi
 			return 0
 		fi
-		_zp_runtime_error "$rc" "shared checkout failed; shell state unchanged"
+		[[ "$ZP_WORKTREE_LAST_ERROR" == 'mutation '* ]] || _zp_runtime_error "$rc" "${ZP_WORKTREE_LAST_ERROR:-shared checkout failed}"
 		return 0
 	} always {
 		unset REPLY
@@ -1552,7 +1665,7 @@ checkout() {
 			if _zp_switch "$name"; then _zp_runtime_ok; fi
 			return 0
 		fi
-		_zp_runtime_error "$rc" "shared checkout failed; shell state unchanged"
+		[[ "$ZP_WORKTREE_LAST_ERROR" == 'mutation '* ]] || _zp_runtime_error "$rc" "${ZP_WORKTREE_LAST_ERROR:-shared checkout failed}"
 		return 0
 	} always {
     unset REPLY

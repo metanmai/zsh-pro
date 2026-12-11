@@ -160,7 +160,10 @@ func TestLiveSecretPolicyCompositionRejectsPostAttachSecretCanary(t *testing.T) 
 		root,
 		repository,
 		provider,
-		cli.NewRuntimeWorktreeFactory(provider, provider, provider),
+		cli.NewRuntimeWorktreeFactory(provider, provider, provider, func(root *cli.RuntimeRoot) (worktree.Repository, error) {
+			repository, vaultParent := root.Files()
+			return store.NewRuntime(repository, vaultParent, provider)
+		}),
 		nil,
 	)
 	if err := authority.MaterializeCommittedWorktree(ctx, "main", result.OID); err != nil {
@@ -1646,6 +1649,8 @@ func TestMainIngestAllowsOnlyExactLoaderSymbols(t *testing.T) {
 		"ZP_WORKTREE_APPLIED_REVISION", "ZP_WORKTREE_ATTACHED", "ZP_WORKTREE_AUTO_APPLY_DEFAULT",
 		"ZP_WORKTREE_AUTO_APPLY_EFFECTIVE", "ZP_WORKTREE_BASELINE_COUNTS", "ZP_WORKTREE_BASELINE_FIELDS",
 		"ZP_WORKTREE_CAPABILITY", "ZP_WORKTREE_CONFLICT_COUNT", "ZP_WORKTREE_GUARD", "ZP_WORKTREE_LAST_ERROR",
+		"ZP_WORKTREE_MUTATION_OPERATION_ID", "ZP_WORKTREE_MUTATION_VERB", "ZP_WORKTREE_MUTATION_CREATE",
+		"ZP_WORKTREE_MUTATION_BRANCH", "ZP_WORKTREE_MUTATION_FINGERPRINT", "ZP_WORKTREE_MUTATION_STATUS", "ZP_WORKTREE_MUTATION_REVISION",
 		"ZP_WORKTREE_OPERATION_SEQUENCE", "ZP_WORKTREE_RECONCILE_REQUIRED", "ZP_WORKTREE_SHELL_ID", "ZP_WORKTREE_UNSUPPORTED",
 		"_ZP_WORKTREE_CAPTURE_COUNTS", "_ZP_WORKTREE_CAPTURE_FIELDS", "precmd_functions", "zle_bracketed_paste", "zshexit_functions",
 	}
@@ -1662,6 +1667,7 @@ func TestMainIngestAllowsOnlyExactLoaderSymbols(t *testing.T) {
 		"_zp_worktree_detach", "_zp_worktree_disable", "_zp_worktree_dispatcher_installed", "_zp_worktree_effective_auto_apply",
 		"_zp_worktree_ensure_attached", "_zp_worktree_ensure_attached_impl", "_zp_worktree_error", "_zp_worktree_install_transition", "_zp_worktree_invoke",
 		"_zp_worktree_line_finish", "_zp_worktree_needs_legacy_switch", "_zp_worktree_next_operation", "_zp_worktree_parse_publish_response",
+		"_zp_worktree_mutate", "_zp_worktree_recover_mutation",
 		"_zp_worktree_pid_owned", "_zp_worktree_precmd", "_zp_worktree_protected_call", "_zp_worktree_publish", "_zp_worktree_publish_impl",
 		"_zp_worktree_pull", "_zp_worktree_pull_impl", "_zp_worktree_refresh_auto_apply",
 		"_zp_worktree_reap_exited_pid", "_zp_worktree_resolve_shared", "_zp_worktree_resolve_shared_impl",

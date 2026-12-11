@@ -783,9 +783,15 @@ func testWorktreeMutationLostResponse(t *testing.T, mutation string) {
 	}
 	calls := filepath.Join(fixture.testRoot, "mutation-calls")
 	marker := filepath.Join(fixture.testRoot, "service-completed")
+	failPrepare := filepath.Join(fixture.testRoot, "fail-reconciliation-once")
 	shim := `#!/bin/sh
 set -eu
 printf '%s\n' "${3-}" >> ` + worktreeShellQuote(calls) + `
+if [ "${3-}" = prepare ] && [ -f ` + worktreeShellQuote(failPrepare) + ` ]; then
+  rm ` + worktreeShellQuote(failPrepare) + `
+  cat >/dev/null
+  exit 71
+fi
 if [ "${3-}" != attach ]; then exec "$ZP15_REAL_BINARY" "$@"; fi
 IFS= read -r header
 IFS= read -r operation_tag
@@ -793,11 +799,12 @@ IFS= read -r operation
 IFS= read -r mode_tag
 IFS= read -r mode
 if [ "$mode" != mutate ]; then
+  printf '%s\n' "$mode" >> ` + worktreeShellQuote(calls) + `
   { printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@"
   exit
 fi
 printf '%s\n' mutate >> ` + worktreeShellQuote(calls) + `
-reply=$({ printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@")
+reply=$({ printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@" 2>` + worktreeShellQuote(marker+".error") + `)
 printf '%s\n' "$reply" > ` + worktreeShellQuote(marker) + `
 exec 9<>` + worktreeShellQuote(barrier) + `
 IFS= read -r decision <&9
@@ -833,13 +840,15 @@ zsh-pro sync || return 10
 	if runtime.GOOS == "linux" {
 		pipesBefore = processPipeCount(t, shell.cmd.Process.Pid)
 	}
-	out, rc := shell.runWithin(t, `mutation_started=$EPOCHREALTIME
+	out, rc := shell.runWithin(t, `() {
+mutation_started=$EPOCHREALTIME
 zsh-pro `+mutation+`
 mutation_rc=$?
 (( EPOCHREALTIME - mutation_started <= 0.250 )) || return 81
 (( mutation_rc != 0 )) || return 82
 [[ "${parameters[ZP_WORKTREE_MUTATION_OPERATION_ID]-}" != *export* ]] || return 83
 print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
+}
 `, time.Second)
 	fields := strings.Split(strings.TrimSpace(out), "|")
 	if rc != 0 || len(fields) != 2 || fields[0] != "mutation outcome pending; run zsh-pro sync" || fields[1] == "" {
@@ -862,7 +871,8 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
 		wantBranch = before.Branch
 	}
 	if after.HeadRevision != wantRevision || after.Branch != wantBranch {
-		t.Fatalf("durable mutation = %s/%d, want %s/%d", after.Branch, after.HeadRevision, wantBranch, wantRevision)
+		diagnostic, _ := os.ReadFile(marker + ".error")
+		t.Fatalf("durable mutation = %s/%d, want %s/%d (%s)", after.Branch, after.HeadRevision, wantBranch, wantRevision, diagnostic)
 	}
 	reply, err := os.ReadFile(marker)
 	if err != nil || string(reply) != fmt.Sprintf("ZPWM 1 1 0 %d\n", wantRevision) {
@@ -880,17 +890,52 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
 	if got := shell.runOK(t, "print -r -- sentinel"); got != "sentinel\n" {
 		t.Fatalf("next command output = %q", got)
 	}
-	got := shell.runOK(t, `zsh-pro sync || return 84
+	wantResultCalls, wantPrepareCalls := 1, 1
+	if mutation == "checkout feature" {
+		if err := os.WriteFile(failPrepare, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := shell.runOK(t, `() {
+zsh-pro sync && return 86
+[[ "$ZP_WORKTREE_MUTATION_STATUS" == committed && -n "$ZP_WORKTREE_MUTATION_OPERATION_ID" ]] || return 87
+print -r -- "$ZP_LAST_RUNTIME_STATUS|$ZP_LAST_RUNTIME_ERROR|$ZP_WORKTREE_LAST_ERROR"
+}`)
+		const committedPending = "mutation committed; shell reconciliation pending; run zsh-pro sync"
+		if got != "1|"+committedPending+"|"+committedPending+"\n" {
+			t.Fatalf("failed reconciliation lost committed truth: %q", got)
+		}
+		wantResultCalls++
+		wantPrepareCalls++
+	}
+	got := shell.runOK(t, `() {
+zsh-pro sync || return 84
 [[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || return 85
 print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
+}
 `)
 	want := fmt.Sprintf("%d|print -r -- %s\n", wantRevision, wantValue)
 	if got != want {
 		t.Fatalf("recovered shell = %q, want %q", got, want)
 	}
 	final := readState()
+	var recordedAcknowledgements int
+	for _, receipt := range final.OperationReceipts {
+		if receipt.Kind == worktree.ReceiptAcknowledge && receipt.ShellID == strings.Repeat("d", 64) {
+			recordedAcknowledgements++
+		}
+	}
+	wantAcknowledgements := 1
+	if mutation == "checkout -b feature" {
+		wantAcknowledgements = 0
+	}
 	log, err := os.ReadFile(calls)
-	if err != nil || strings.Count(string(log), "mutate\n") != 1 || final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) {
+	if err != nil || strings.Count(string(log), "mutate\n") != 1 ||
+		strings.Count(string(log), "mutation-result\n") != wantResultCalls ||
+		strings.Count(string(log), "prepare\n") != wantPrepareCalls ||
+		strings.Count(string(log), "acknowledge\n") != wantAcknowledgements ||
+		recordedAcknowledgements != wantAcknowledgements ||
+		final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) ||
+		final.Shells[strings.Repeat("d", 64)].AppliedRevision != wantRevision {
 		t.Fatalf("sync repeated mutation: revision=%d calls=%q error=%v", final.HeadRevision, log, err)
 	}
 }
