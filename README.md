@@ -35,6 +35,8 @@ alias ll
 
 In a second interactive zsh, `zsh-pro status` and `zsh-pro diff` show the same shared worktree. Managed changes apply between commands. Each terminal keeps its own current directory, jobs, and history.
 
+If checkout or reset reports a pending outcome, run `zsh-pro sync` in the same terminal. It checks the recorded outcome and reconciles the shell. You can then use `zsh-pro status` to see the shared branch and the revision applied in that terminal.
+
 | Command | Effect |
 | --- | --- |
 | `zsh-pro branch` | List profile branches. |
