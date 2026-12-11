@@ -970,8 +970,8 @@ _zp_worktree_invoke() {
 		[[ -o xtrace ]] && xtrace_was_on=1
 		setopt NOXTRACE 2>/dev/null || return 1
 		ZP_WORKTREE_CALL_CAPABILITY="$ZP_WORKTREE_CAPABILITY"
-		if [[ -o interactive && -o monitor ]]; then monitor_was_on=1; unsetopt MONITOR; fi
-		if [[ -o interactive && -o notify ]]; then notify_was_on=1; unsetopt NOTIFY; fi
+		if [[ -o interactive && -o monitor ]]; then monitor_was_on=1; setopt NOMONITOR; fi
+		if [[ -o interactive && -o notify ]]; then notify_was_on=1; setopt NONOTIFY; fi
 		if fc -p 2>/dev/null; then history_pushed=1; else return 1; fi
 		case "$operation" in
 			attach)
