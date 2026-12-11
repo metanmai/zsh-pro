@@ -790,6 +790,11 @@ func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentP
 	if err := syscall.Mkfifo(barrier, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	control, err := os.OpenFile(barrier, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = control.Close() }()
 	calls := filepath.Join(fixture.testRoot, "mutation-calls")
 	marker := filepath.Join(fixture.testRoot, "service-completed")
 	failPrepare := filepath.Join(fixture.testRoot, "fail-reconciliation-once")
@@ -807,10 +812,7 @@ if [ "${3-}" = acknowledge ] && [ -f ` + worktreeShellQuote(failAck) + ` ]; then
   rm ` + worktreeShellQuote(failAck) + `
   reply=$("$ZP15_REAL_BINARY" "$@")
   printf '%s\n' "$reply" > ` + worktreeShellQuote(ackMarker) + `
-  exec 9<>` + worktreeShellQuote(barrier) + `
-  IFS= read -r decision <&9
-  printf '%s\n' "$reply"
-  exit
+  exit 71
 fi
 if [ "${3-}" != attach ]; then exec "$ZP15_REAL_BINARY" "$@"; fi
 IFS= read -r header
@@ -828,7 +830,7 @@ reply=$({ printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mo
 printf '%s\n' "$reply" > ` + worktreeShellQuote(marker) + `
 exec 9<>` + worktreeShellQuote(barrier) + `
 IFS= read -r decision <&9
-printf '%s\n' "$reply"
+exit 71
 `
 	if err := os.WriteFile(filepath.Join(fixture.binDir, "zsh-pro"), []byte(shim), 0o700); err != nil {
 		t.Fatal(err)
@@ -856,6 +858,46 @@ zsh-pro sync || return 10
 		return state
 	}
 	before := readState()
+	// Release the fault barrier as soon as both the real response and its
+	// matching durable receipt exist. A helper exit then loses the reply
+	// immediately. Separate stalled-reader tests exercise forced termination.
+	barrierCtx, cancelBarrier := context.WithTimeout(context.Background(), time.Second)
+	barrierDone := make(chan error, 1)
+	go func() {
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-barrierCtx.Done():
+				barrierDone <- barrierCtx.Err()
+				return
+			case <-tick.C:
+				reply, err := os.ReadFile(marker)
+				if err != nil || !bytes.HasSuffix(reply, []byte{'\n'}) {
+					continue
+				}
+				state, err := stateStore.Read(barrierCtx)
+				if err == nil {
+					err = fmt.Errorf("missing matching mutation receipt before reply loss")
+					for _, receipt := range state.OperationReceipts {
+						if receipt.Kind == worktree.ReceiptMutation && receipt.ShellID == strings.Repeat("d", 64) &&
+							string(reply) == fmt.Sprintf("ZPWM 1 1 0 %d\n", receipt.Mutation.Revision) {
+							_, err = io.WriteString(control, "drop\n")
+							break
+						}
+					}
+				}
+				barrierDone <- err
+				return
+			}
+		}
+	}()
+	defer func() {
+		cancelBarrier()
+		if err := <-barrierDone; err != nil {
+			t.Errorf("post-commit reply barrier: %v", err)
+		}
+	}()
 	pipesBefore := 0
 	if runtime.GOOS == "linux" {
 		pipesBefore = processPipeCount(t, shell.cmd.Process.Pid)

@@ -35,6 +35,8 @@ The parent shell retains only non-exported request identity and status after los
 
 Each test runs a retained `zsh -f` and the production binary. A test helper records the complete response after the real service returns, then waits on a FIFO. The shell discards the blocked transport within its original 250 ms budget. Linux checks the shell's open pipe count and child list, and each test sends a sentinel through the retained shell before explicit sync.
 
+After release, a repeat macOS run exposed timing variation in the test wrapper. The regression tests now inspect the real Git reflog outside the timed call. Once the service response and matching durable receipt exist, the test signals the helper to exit with the response withheld. The same 250 ms bound applies. Separate stalled-helper tests verify cancellation, owned child cleanup and descriptor cleanup.
+
 | Request | Durable result before sync | Reconciliation |
 | --- | --- | --- |
 | `checkout feature` | One receipt, branch `feature`, revision 3 | The first result-only sync deliberately fails prepare and reports committed with reconciliation pending. The next sync applies and acknowledges revision 3 once. |
