@@ -797,6 +797,13 @@ func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentP
 	defer func() { _ = control.Close() }()
 	calls := filepath.Join(fixture.testRoot, "mutation-calls")
 	marker := filepath.Join(fixture.testRoot, "service-completed")
+	loseResult := filepath.Join(fixture.testRoot, "lose-result-once")
+	loseFirstReceipt := filepath.Join(fixture.testRoot, "interrupt-before-report")
+	if concurrentPublish {
+		if err := os.WriteFile(loseFirstReceipt, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	failPrepare := filepath.Join(fixture.testRoot, "fail-reconciliation-once")
 	failAck := filepath.Join(fixture.testRoot, "lose-acknowledgement-once")
 	ackMarker := filepath.Join(fixture.testRoot, "acknowledgement-completed")
@@ -820,13 +827,14 @@ IFS= read -r operation_tag
 IFS= read -r operation
 IFS= read -r mode_tag
 IFS= read -r mode
-if [ "$mode" != mutate ]; then
-  printf '%s\n' "$mode" >> ` + worktreeShellQuote(calls) + `
+printf '%s\n' "$mode" >> ` + worktreeShellQuote(calls) + `
+if [ "$mode" != mutate ] && ! { [ "$mode" = mutation-result ] && [ -f ` + worktreeShellQuote(loseResult) + ` ]; }; then
   { printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@"
   exit
 fi
-printf '%s\n' mutate >> ` + worktreeShellQuote(calls) + `
+if [ "$mode" = mutation-result ]; then rm ` + worktreeShellQuote(loseResult) + `; fi
 reply=$({ printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@" 2>` + worktreeShellQuote(marker+".error") + `)
+if [ "$mode" = mutate ] && [ -f ` + worktreeShellQuote(loseFirstReceipt) + ` ]; then exit 71; fi
 printf '%s\n' "$reply" > ` + worktreeShellQuote(marker) + `
 exec 9<>` + worktreeShellQuote(barrier) + `
 IFS= read -r decision <&9
@@ -911,19 +919,12 @@ mutation_elapsed=$(( EPOCHREALTIME - mutation_started ))
 print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID|$mutation_elapsed|$mutation_rc"
 }
 `, time.Second)
-	reply, replyErr := os.ReadFile(marker)
-	if replyErr != nil {
-		diagnostic, _ := os.ReadFile(marker + ".error")
-		log, _ := os.ReadFile(calls)
-		t.Fatalf("%s service did not finish before transport interruption: rc=%d output=%q calls=%q diagnostic=%q marker=%v",
-			mutation, rc, out, log, diagnostic, replyErr)
-	}
 	fields := strings.Split(strings.TrimSpace(out), "|")
 	if rc != 0 || len(fields) != 4 || fields[0] != "mutation outcome pending; run zsh-pro sync" || fields[1] == "" || fields[3] == "0" {
 		t.Fatalf("%s did not preserve pending truth within 250ms: rc=%d output=%q", mutation, rc, out)
 	}
 	if elapsed, err := strconv.ParseFloat(fields[2], 64); err != nil || elapsed > 0.250 {
-		t.Fatalf("%s service completed but shell exceeded 250ms: elapsed=%q error=%v", mutation, fields[2], err)
+		t.Fatalf("%s shell exceeded 250ms: elapsed=%q error=%v", mutation, fields[2], err)
 	}
 	if runtime.GOOS == "linux" {
 		if children := processChildren(t, shell.cmd.Process.Pid); len(children) != 0 {
@@ -932,6 +933,26 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID|$mutatio
 		if pipes := processPipeCount(t, shell.cmd.Process.Pid); pipes != pipesBefore {
 			t.Fatalf("transport leaked pipes: %d -> %d", pipesBefore, pipes)
 		}
+	}
+	resultProbes := 0
+	reply, replyErr := os.ReadFile(marker)
+	if os.IsNotExist(replyErr) {
+		// The original call can legitimately time out after the journal is
+		// installed but before Git and the worktree both finish. Complete
+		// that journal with a result-only sync and drop its committed reply.
+		if err := os.WriteFile(loseResult, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		probe, rc := shell.runWithin(t, `zsh-pro sync; probe_rc=$?; print -r -- "$probe_rc|$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"`, time.Second)
+		if rc != 0 || strings.TrimSpace(probe) != "1|mutation outcome pending; run zsh-pro sync|"+fields[1] {
+			t.Fatalf("lost result-only response changed the pending operation: %q, %d", probe, rc)
+		}
+		resultProbes++
+		reply, replyErr = os.ReadFile(marker)
+	}
+	if replyErr != nil {
+		diagnostic, _ := os.ReadFile(marker + ".error")
+		t.Fatalf("%s never reached durable response loss: %v, diagnostic=%q", mutation, replyErr, diagnostic)
 	}
 	after := readState()
 	wantRevision, wantBranch, wantValue := before.HeadRevision+1, "feature", "initial"
@@ -1000,7 +1021,7 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID|$mutatio
 	if err != nil || !bytes.Equal(logBefore, logAfter) {
 		t.Fatalf("automatic hooks invoked a helper while mutation was pending: %v", err)
 	}
-	wantResultCalls, wantPrepareCalls, wantAckRetries := 1, 1, 0
+	wantResultCalls, wantPrepareCalls, wantAckRetries := 1+resultProbes, 1, 0
 	if mutation == "checkout feature" {
 		if err := os.WriteFile(failPrepare, nil, 0o600); err != nil {
 			t.Fatal(err)
