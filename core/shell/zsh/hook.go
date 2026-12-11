@@ -1067,9 +1067,11 @@ _zp_worktree_valid_hex64() {
 }
 
 _zp_worktree_valid_uint() {
-  local value="$1"
+  local value="$1" minimum="${2-}"
   [[ "$value" == <-> && "$value" != 0 && ( ${#value} == 1 || "$value" != 0* ) ]] &&
-    { (( ${#value} < 20 )) || { (( ${#value} == 20 )) && [[ "$value" < 18446744073709551616 ]]; }; }
+    { (( ${#value} < 20 )) || { (( ${#value} == 20 )) && [[ "$value" < 18446744073709551616 ]]; }; } &&
+    { [[ -z "$minimum" ]] || (( ${#value} > ${#minimum} )) ||
+      { (( ${#value} == ${#minimum} )) && [[ "$value" == "$minimum" || "$value" > "$minimum" ]]; }; }
 }
 
 _zp_worktree_refresh_auto_apply() {
@@ -1265,8 +1267,8 @@ _zp_worktree_apply_transition() {
 		_zp_worktree_budget_check "$deadline" || return 124
     [[ "${ZP_WORKTREE_REPLY_PROTOCOL-}" == 1 && "${ZP_WORKTREE_REPLY_COMPLETE-}" == 1 ]] || return 1
     revision="${ZP_WORKTREE_REPLY_REVISION-}" token="${ZP_WORKTREE_REPLY_TOKEN-}" fingerprint="${ZP_WORKTREE_REPLY_FINGERPRINT-}"
-    _zp_worktree_valid_uint "$revision" && _zp_worktree_valid_uint "$token" && _zp_worktree_valid_hex64 "$fingerprint" || return 1
-    [[ -z "${ZP_WORKTREE_MUTATION_REVISION-}" || "$revision" == "$ZP_WORKTREE_MUTATION_REVISION" ]] || return 1
+    _zp_worktree_valid_uint "$revision" "${ZP_WORKTREE_MUTATION_REVISION-}" &&
+      _zp_worktree_valid_uint "$token" && _zp_worktree_valid_hex64 "$fingerprint" || return 1
 		if (( ${+functions[$apply_name]} || ${+functions[$reverse_name]} )); then
       (( ${+functions[$apply_name]} && ${+functions[$reverse_name]} )) || return 1
 			_zp_worktree_install_transition "$apply_name" "$reverse_name" "$old_reverse" || return $?
@@ -1519,7 +1521,10 @@ _zp_worktree_recover_mutation() {
 		fi
 		if [[ "$committed" == 1 ]]; then
 			typeset -g +x ZP_WORKTREE_MUTATION_STATUS=committed ZP_WORKTREE_MUTATION_REVISION="$revision"
-			if ! _zp_worktree_pull_impl "$deadline" || [[ "$ZP_WORKTREE_APPLIED_REVISION" != "$revision" ]]; then
+			# A concurrent publisher may advance head after the receipt was
+			# recorded. Acknowledge the exact prepared revision, with the
+			# original mutation revision as the minimum acceptable target.
+			if ! _zp_worktree_pull_impl "$deadline" || ! _zp_worktree_valid_uint "$ZP_WORKTREE_APPLIED_REVISION" "$revision"; then
 				_zp_worktree_error "$committed_message"
 				return 1
 			fi

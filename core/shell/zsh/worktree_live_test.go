@@ -762,19 +762,27 @@ func TestWorktreeAdversarialDriverContract(t *testing.T) {
 const firstSyncCanonicalValue = "value-canary"
 
 func TestWorktreeCheckoutLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "checkout feature")
+	testWorktreeMutationLostResponse(t, "checkout feature", false)
 }
 
 func TestWorktreeCheckoutCreateLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "checkout -b feature")
+	testWorktreeMutationLostResponse(t, "checkout -b feature", false)
 }
 
 func TestWorktreeResetHardLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "reset --hard")
+	testWorktreeMutationLostResponse(t, "reset --hard", false)
 }
 
-func testWorktreeMutationLostResponse(t *testing.T, mutation string) {
+func TestWorktreeMutationRecoveryConvergesAfterConcurrentPublish(t *testing.T) {
+	testWorktreeMutationLostResponse(t, "reset --hard", true)
+}
+
+func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentPublish bool) {
 	t.Helper()
+	actualGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
 	root, binary := buildFirstSyncBinary(t)
 	fixture := newFirstSyncFixture(t, root, binary, "lost-response")
 	barrier := filepath.Join(fixture.testRoot, "barrier")
@@ -811,6 +819,18 @@ IFS= read -r decision <&9
 printf '%s\n' "$reply"
 `
 	if err := os.WriteFile(filepath.Join(fixture.binDir, "zsh-pro"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitShim := `#!/bin/sh
+for arg do
+  if [ "$arg" = --create-reflog ]; then
+    printf '%s\n' create-ref >> ` + worktreeShellQuote(calls) + `
+    break
+  fi
+done
+exec ` + worktreeShellQuote(actualGit) + ` "$@"
+`
+	if err := os.WriteFile(filepath.Join(fixture.binDir, "git"), []byte(gitShim), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	shell, _ := fixture.shell(t, "lose-mutation-reply")
@@ -887,6 +907,38 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
 	if receipts != 1 {
 		t.Fatalf("got %d exact mutation receipts", receipts)
 	}
+	if concurrentPublish {
+		provider := Provider{}
+		service, err := worktree.NewService(stateStore, worktree.NewRegistry(provider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		capability, err := model.NewShellCapability(bytes.Repeat([]byte{'e'}, model.ShellCapabilityBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := model.ShellCredential{ShellID: strings.Repeat("e", 64), Capability: capability}
+		ctx := context.Background()
+		attached, err := service.Attach(ctx, model.AttachRequest{
+			OperationID: "peer-attach-after-mutation", Credential: remote,
+			Initial: model.LiveSnapshot{States: model.CloneLiveStates(after.Shared)},
+		})
+		if err != nil || !attached.Attached || attached.ReconcileRequired || attached.Revision != wantRevision {
+			t.Fatalf("attach concurrent publisher = (%#v, %v)", attached, err)
+		}
+		wantValue = "published-after-mutation"
+		published, err := service.Publish(ctx, model.PublishRequest{
+			OperationID: "peer-publish-after-mutation", Credential: remote, AcknowledgedRevision: attached.Revision,
+			Delta: []model.LiveChange{{
+				Kind: model.LiveUpdate, Identity: model.Identity{Kind: model.LiveAlias, Name: "zp15_first_sync"},
+				Value: model.ScalarLiveValue("print -r -- " + wantValue),
+			}},
+		})
+		if err != nil || published.SharedRevision != wantRevision+1 {
+			t.Fatalf("concurrent publish = (%#v, %v)", published, err)
+		}
+		after, wantRevision = readState(), published.SharedRevision
+	}
 	if got := shell.runOK(t, "print -r -- sentinel"); got != "sentinel\n" {
 		t.Fatalf("next command output = %q", got)
 	}
@@ -907,15 +959,27 @@ print -r -- "$ZP_LAST_RUNTIME_STATUS|$ZP_LAST_RUNTIME_ERROR|$ZP_WORKTREE_LAST_ER
 		wantResultCalls++
 		wantPrepareCalls++
 	}
-	got := shell.runOK(t, `() {
-zsh-pro sync || return 84
+	got, syncStatus := shell.run(t, `() {
+functions[_zp_test_original_invoke]=$functions[_zp_worktree_invoke]
+typeset -ga _zp_test_trace=()
+_zp_worktree_invoke() {
+  local _zp_test_invoke_start=$EPOCHREALTIME _zp_test_invoke_status=0
+  _zp_test_original_invoke "$@" || _zp_test_invoke_status=$?
+  _zp_test_trace+=("$1:$3:$_zp_test_invoke_status:$(( EPOCHREALTIME - _zp_test_invoke_start ))")
+  return "$_zp_test_invoke_status"
+}
+zsh-pro sync || {
+  print -rl -- "${_zp_test_trace[@]}" "applied=$ZP_WORKTREE_APPLIED_REVISION" "expected=$ZP_WORKTREE_MUTATION_REVISION"
+  return 84
+}
 [[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || return 85
 print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
 }
 `)
 	want := fmt.Sprintf("%d|print -r -- %s\n", wantRevision, wantValue)
-	if got != want {
-		t.Fatalf("recovered shell = %q, want %q", got, want)
+	if syncStatus != 0 || got != want {
+		log, _ := os.ReadFile(calls)
+		t.Fatalf("recovered shell = (%d, %q), want %q; calls=%q", syncStatus, got, want, log)
 	}
 	final := readState()
 	var recordedAcknowledgements int
@@ -925,14 +989,17 @@ print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
 		}
 	}
 	wantAcknowledgements := 1
+	wantRefCreations := 0
 	if mutation == "checkout -b feature" {
 		wantAcknowledgements = 0
+		wantRefCreations = 1
 	}
 	log, err := os.ReadFile(calls)
 	if err != nil || strings.Count(string(log), "mutate\n") != 1 ||
 		strings.Count(string(log), "mutation-result\n") != wantResultCalls ||
 		strings.Count(string(log), "prepare\n") != wantPrepareCalls ||
 		strings.Count(string(log), "acknowledge\n") != wantAcknowledgements ||
+		strings.Count(string(log), "create-ref\n") != wantRefCreations ||
 		recordedAcknowledgements != wantAcknowledgements ||
 		final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) ||
 		final.Shells[strings.Repeat("d", 64)].AppliedRevision != wantRevision {
