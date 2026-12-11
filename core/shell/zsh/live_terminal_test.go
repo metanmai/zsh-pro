@@ -1560,7 +1560,8 @@ run_bounded() {
   if kill -0 "$runtime_watchdog" 2>/dev/null; then
     kill -TERM "$runtime_watchdog" 2>/dev/null || :
   fi
-  wait "$runtime_watchdog"
+  # macOS /bin/sh reports the intentional TERM to wait's stderr.
+  wait "$runtime_watchdog" 2>/dev/null
   runtime_watchdog_rc=$?
   if [ "$runtime_watchdog_rc" -eq 124 ]; then return 124; fi
   return "$runtime_child_rc"

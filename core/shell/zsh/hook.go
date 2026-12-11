@@ -638,7 +638,7 @@ _zp_worktree_capture_append_record() {
   done
   _zp_worktree_budget_check "$deadline" || { _zp_worktree_capture_clear; return 124; }
   (( snapshot_bytes <= 2097152 - encoded_bytes )) || { _zp_worktree_capture_clear; return 1; }
-  _ZP_WORKTREE_CAPTURE_FIELDS+=("$@")
+  _ZP_WORKTREE_CAPTURE_FIELDS+=("${(pj:\0:)@}"$'\0')
   _ZP_WORKTREE_CAPTURE_COUNTS+=("$field_count")
   (( ++snapshot_records, snapshot_bytes += encoded_bytes ))
   return 0
@@ -648,7 +648,7 @@ _zp_worktree_capture() {
   local deadline="$1" name descriptor value option_state rc=1
   local -a elements
   local -i snapshot_records=0 snapshot_bytes=21 scan_count=0
-  _ZP_WORKTREE_CAPTURE_FIELDS=(ZP_LIVE_SNAPSHOT 1)
+  _ZP_WORKTREE_CAPTURE_FIELDS=($'ZP_LIVE_SNAPSHOT\0001\0')
   _ZP_WORKTREE_CAPTURE_COUNTS=(2)
   {
     _zp_worktree_budget_check "$deadline" || return 124
@@ -679,7 +679,12 @@ _zp_worktree_capture() {
       [[ "${name:l}" != _zp_* && "${name:l}" != __zp_* ]] || continue
       [[ "$name" == [0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]* && "$name" != *[^0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-]* ]] || continue
       value="${functions[$name]}"
-      _zp_worktree_capture_append_record "$deadline" R function "$name" body 1 "$value" || return $?
+      # Completion systems can register thousands of functions. Their six
+      # fields have a fixed shape, so append directly after validating the name.
+      (( ++snapshot_records <= 10000 )) || return 1
+      (( (snapshot_bytes += 20 + ${#name} + ${#value}) <= 2097152 )) || return 1
+      _ZP_WORKTREE_CAPTURE_FIELDS+=($'R\0function\0'"$name"$'\0body\0001\0'"$value"$'\0')
+      _ZP_WORKTREE_CAPTURE_COUNTS+=(6)
       value=''
     done
     _zp_worktree_budget_check "$deadline" || return 124
@@ -699,11 +704,11 @@ _zp_worktree_capture() {
       # six NUL-terminated fields have 21 fixed bytes plus name and value.
       (( ++snapshot_records <= 10000 )) || return 1
       (( (snapshot_bytes += 21 + ${#name} + ${#option_state}) <= 2097152 )) || return 1
-      _ZP_WORKTREE_CAPTURE_FIELDS+=(R option "$name" boolean 1 "$option_state")
+      _ZP_WORKTREE_CAPTURE_FIELDS+=($'R\0option\0'"$name"$'\0boolean\0001\0'"$option_state"$'\0')
       _ZP_WORKTREE_CAPTURE_COUNTS+=(6)
     done
     _zp_worktree_budget_check "$deadline" || return 124
-    _ZP_WORKTREE_CAPTURE_FIELDS+=(E)
+    _ZP_WORKTREE_CAPTURE_FIELDS+=($'E\0')
     _ZP_WORKTREE_CAPTURE_COUNTS+=(1)
     rc=0
   } always {
@@ -727,13 +732,30 @@ _zp_worktree_write_scalar_record() {
 
 _zp_worktree_write_snapshot_records() {
   local tag="$1" fields_name="$2" counts_name="$3" deadline="$4" payload marker LC_ALL=C
-  local -i offset=0 count length end addition snapshot_bytes=0 snapshot_records=0
+  local -i offset=0 count length end addition index=0 snapshot_bytes=0 snapshot_records=0
   local -a fields counts record encoded
   _zp_worktree_budget_check "$deadline" || return 124
   fields=("${(@P)fields_name}")
   counts=("${(@P)counts_name}")
   _zp_worktree_budget_check "$deadline" || return 124
   (( ${#counts} <= 10002 )) || return 1
+  # Current loaders keep one NUL-framed record per element. Older sourced
+  # loaders may still have a flattened baseline until the next acknowledgement.
+  if [[ "${fields[1]}" == $'ZP_LIVE_SNAPSHOT\0001\0' ]]; then
+    (( ${#fields} == ${#counts} )) && [[ "${fields[-1]}" == $'E\0' ]] || return 1
+    for payload in "${fields[@]}"; do
+      (( ++index % 64 != 0 )) || _zp_worktree_budget_check "$deadline" || return 124
+      length=${#payload}
+      (( (snapshot_bytes += length) <= 2097152 )) || return 1
+      addition=$(( ${#tag} + ${#length} + length + 3 ))
+      (( (ZP_WORKTREE_FRAME_BYTES += addition) <= 2101248 )) || return 1
+      encoded+=("$tag $length"$'\n'"$payload"$'\n')
+    done
+    (( ZP_WORKTREE_FRAME_RECORDS_WRITTEN += index ))
+    _zp_worktree_budget_check "$deadline" || return 124
+    builtin print -rn -- "${(j::)encoded}"
+    return $?
+  fi
   for count in "${counts[@]}"; do
     _zp_worktree_budget_check "$deadline" || return 124
     [[ "$count" == <-> && "$count" != 0 ]] || return 1
@@ -929,6 +951,9 @@ _zp_worktree_abort_transport() {
 }
 
 _zp_worktree_invoke() {
+  # Keep transport children out of interactive job notifications. Restore the
+  # caller's job-control options when this private operation returns.
+  local monitor_was_on=0 notify_was_on=0
   local operation="$1" result_name="$2" mode="$3" operation_id="$4" revision="$5" token="$6"
   local identity_kind="$7" identity_name="$8" apply_name="$9" reverse_name="${10}"
   local baseline_fields="${11}" baseline_counts="${12}" current_fields="${13}" current_counts="${14}"
@@ -945,6 +970,8 @@ _zp_worktree_invoke() {
 		[[ -o xtrace ]] && xtrace_was_on=1
 		setopt NOXTRACE 2>/dev/null || return 1
 		ZP_WORKTREE_CALL_CAPABILITY="$ZP_WORKTREE_CAPABILITY"
+		if [[ -o interactive && -o monitor ]]; then monitor_was_on=1; unsetopt MONITOR; fi
+		if [[ -o interactive && -o notify ]]; then notify_was_on=1; unsetopt NOTIFY; fi
 		if fc -p 2>/dev/null; then history_pushed=1; else return 1; fi
 		case "$operation" in
 			attach)
@@ -1012,6 +1039,8 @@ _zp_worktree_invoke() {
 			_zp_worktree_abort_transport "$deadline" "$termination_deadline" || :
 		fi
 		captured='' line='' ZP_WORKTREE_CALL_CAPABILITY='' operation_id='' token='' deadline='' termination_deadline='' remaining=''
+		if (( monitor_was_on )); then setopt MONITOR; fi
+		if (( notify_was_on )); then setopt NOTIFY; fi
 		helper_pid=0 writer_pid=0 closer_pid=0 helper_job=0 writer_job=0 closer_job=0
 		helper_state=cleared writer_state=cleared closer_state=cleared
 		if (( history_pushed )); then fc -P 2>/dev/null || :; fi

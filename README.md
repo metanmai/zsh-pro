@@ -4,7 +4,7 @@ ZSH Pro gives your zsh environment a local Git history. Ingest your startup file
 
 ## Install
 
-ZSH Pro runs on Linux and macOS and requires zsh and Git. To build from this checkout with Go 1.25 or later, run:
+ZSH Pro runs on Linux and macOS and requires zsh and Git. On Windows, run it inside a WSL distribution with zsh and Git installed. Keep your configuration and profile store in the distribution's Linux home directory. To build from this checkout with Go 1.25 or later, run:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
