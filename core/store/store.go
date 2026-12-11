@@ -339,6 +339,11 @@ func (s *Store) CreateFromForMutation(ctx context.Context, branch, oid string, j
 	// observation context. Cancellation must not erase an already visible ref.
 	readCtx := ctx
 	if ctx.Err() != nil {
+		if s.git.runtimeRoot != nil {
+			// The private helper is still inside the parent shell's bounded
+			// invocation. Let the durable journal drive subsequent readback.
+			return RefMutationOutcome{}, ctx.Err()
+		}
 		var cancel context.CancelFunc
 		readCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
@@ -401,7 +406,7 @@ func (s *Store) ObserveWorkflowMutationRef(ctx context.Context, branch, oid stri
 }
 
 func (s *Store) syncWorkflowMutationRef(ref validatedHeadRef) error {
-	root, err := os.OpenRoot(s.git.repoDir)
+	root, err := s.git.openVerifiedRoot()
 	if err != nil {
 		return ErrGitCommand
 	}

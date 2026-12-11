@@ -49,7 +49,7 @@ type worktreeCommand struct {
 
 // runWorktree parses the entire public invocation before reading sourced-shell
 // context or touching either narrow service dependency.
-func (c *CLI) runWorktree(args []string, stdout, stderr io.Writer) int {
+func (c *CLI) runWorktree(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	command, usage, ok := parseWorktreeCommand(args)
 	if !ok {
 		_, _ = fmt.Fprintln(stderr, usage)
@@ -67,7 +67,6 @@ func (c *CLI) runWorktree(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	ctx := context.Background()
 	switch command.kind {
 	case worktreeStatus:
 		if isNilLike(c.worktreeReader) {
@@ -130,6 +129,12 @@ func (c *CLI) runWorktree(args []string, stdout, stderr io.Writer) int {
 		if isNilLike(c.worktreeWorkflow) {
 			return c.fail(stdout, stderr, false, "worktree checkout unavailable")
 		}
+		if mutation, ok := c.worktreeWorkflow.(commandWorkflowMutation); ok {
+			result, _ := mutation.ExecuteCommandWorkflowMutation(ctx, worktree.WorkflowMutationRequest{
+				Kind: worktree.MutationCheckout, Branch: command.branch, Create: command.create,
+			})
+			return renderWorktreeMutationResult(result, stdout, stderr)
+		}
 		if err := c.worktreeWorkflow.Checkout(ctx, command.branch, command.create); err != nil {
 			return c.fail(stdout, stderr, false, "worktree checkout failed")
 		}
@@ -138,6 +143,10 @@ func (c *CLI) runWorktree(args []string, stdout, stderr io.Writer) int {
 	case worktreeReset:
 		if isNilLike(c.worktreeWorkflow) {
 			return c.fail(stdout, stderr, false, "worktree reset unavailable")
+		}
+		if mutation, ok := c.worktreeWorkflow.(commandWorkflowMutation); ok {
+			result, _ := mutation.ExecuteCommandWorkflowMutation(ctx, worktree.WorkflowMutationRequest{Kind: worktree.MutationResetHard})
+			return renderWorktreeMutationResult(result, stdout, stderr)
 		}
 		if err := c.worktreeWorkflow.ResetHard(ctx); err != nil {
 			return c.fail(stdout, stderr, false, "worktree reset failed")
@@ -156,6 +165,25 @@ func (c *CLI) runWorktree(args []string, stdout, stderr io.Writer) int {
 	default:
 		return c.fail(stdout, stderr, false, "worktree workflow unavailable")
 	}
+}
+
+type commandWorkflowMutation interface {
+	ExecuteCommandWorkflowMutation(context.Context, worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error)
+}
+
+func renderWorktreeMutationResult(result worktree.WorkflowMutationResult, stdout, stderr io.Writer) int {
+	switch {
+	case result.Committed && result.RecoveryRequired:
+		_, _ = fmt.Fprintf(stderr, "mutation committed at revision %d; recovery required\n", result.Revision)
+	case result.Committed:
+		_, _ = fmt.Fprintf(stdout, "mutation committed at revision %d\n", result.Revision)
+		return int(model.ExitClean)
+	case result.RecoveryRequired:
+		_, _ = fmt.Fprintln(stderr, "mutation outcome pending; recovery required")
+	default:
+		_, _ = fmt.Fprintln(stderr, "mutation not committed")
+	}
+	return int(model.ExitRuntimeErr)
 }
 
 func parseWorktreeCommand(args []string) (worktreeCommand, string, bool) {

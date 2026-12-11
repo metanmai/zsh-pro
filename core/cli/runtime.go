@@ -31,20 +31,23 @@ const MaxRuntimeWorktreeFrameBytes = model.MaxSnapshotBytes + 4096
 const MaxRuntimeWorktreeFrameRecords = model.MaxSnapshotRecords + 16
 
 const (
-	worktreeRecordOperation    = 1
-	worktreeRecordMode         = 2
-	worktreeRecordShellID      = 3
-	worktreeRecordCapability   = 4
-	worktreeRecordOperationID  = 5
-	worktreeRecordRevision     = 6
-	worktreeRecordToken        = 7
-	worktreeRecordIdentityKind = 8
-	worktreeRecordIdentityName = 9
-	worktreeRecordApplyName    = 10
-	worktreeRecordReverseName  = 11
-	worktreeRecordBaseline     = 31
-	worktreeRecordCurrent      = 32
-	worktreeRecordFinal        = 255
+	worktreeRecordOperation      = 1
+	worktreeRecordMode           = 2
+	worktreeRecordShellID        = 3
+	worktreeRecordCapability     = 4
+	worktreeRecordOperationID    = 5
+	worktreeRecordRevision       = 6
+	worktreeRecordToken          = 7
+	worktreeRecordIdentityKind   = 8
+	worktreeRecordIdentityName   = 9
+	worktreeRecordApplyName      = 10
+	worktreeRecordReverseName    = 11
+	worktreeRecordMutationVerb   = 12
+	worktreeRecordMutationCreate = 13
+	worktreeRecordMutationBranch = 14
+	worktreeRecordBaseline       = 31
+	worktreeRecordCurrent        = 32
+	worktreeRecordFinal          = 255
 )
 
 type transitionClock interface {
@@ -80,19 +83,22 @@ type runtimeWorktreeBinder interface {
 }
 
 type runtimeWorktreeFrame struct {
-	operation    string
-	mode         string
-	shellID      string
-	capability   string
-	operationID  string
-	revision     string
-	token        string
-	identityKind string
-	identityName string
-	applyName    string
-	reverseName  string
-	baseline     []byte
-	current      []byte
+	operation      string
+	mode           string
+	shellID        string
+	capability     []byte
+	operationID    string
+	revision       string
+	token          string
+	identityKind   string
+	identityName   string
+	applyName      string
+	reverseName    string
+	mutationVerb   string
+	mutationCreate string
+	mutationBranch string
+	baseline       []byte
+	current        []byte
 }
 
 // runtimeRootValidated is a package-local synchronization seam for the
@@ -115,7 +121,7 @@ type runtimeRootEmitter interface {
 // intentionally not part of the user-facing profile surface: the loader uses
 // them to keep emitted source on process-owned pipes rather than reopening a
 // pathname below a configurable runtime directory.
-func (c *CLI) runRuntime(args []string, stdout, stderr io.Writer) int {
+func (c *CLI) runRuntime(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		return runtimeFail(stderr, 2, "usage: zsh-pro runtime <capture|validate> ...")
 	}
@@ -125,13 +131,13 @@ func (c *CLI) runRuntime(args []string, stdout, stderr io.Writer) int {
 	case "validate":
 		return c.runRuntimeValidate(args[1:], stderr)
 	case "worktree":
-		return c.runRuntimeWorktree(args[1:], stdout, stderr)
+		return c.runRuntimeWorktree(ctx, args[1:], stdout, stderr)
 	default:
 		return runtimeFail(stderr, 2, fmt.Sprintf("unknown runtime command %q", args[0]))
 	}
 }
 
-func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
+func (c *CLI) runRuntimeWorktree(parent context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) != 2 {
 		return runtimeFail(stderr, 2, "usage: zsh-pro runtime worktree <attach|publish|prepare|acknowledge|resolve> <seconds>")
 	}
@@ -150,7 +156,7 @@ func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
 	if transitionLimit > DefaultWorktreeTransitionBudget {
 		transitionLimit = DefaultWorktreeTransitionBudget
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), transitionLimit)
+	ctx, cancel := context.WithTimeout(parent, transitionLimit)
 	defer cancel()
 	if err := transitionCheck(ctx, budget); err != nil {
 		return runtimeWorktreeFail(stderr, err)
@@ -177,6 +183,7 @@ func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
 		return runtimeWorktreeFail(stderr, err)
 	}
 	frameBytes, err := readRuntimeWorktreeFrame(ctx, input)
+	defer clear(frameBytes)
 	if err != nil || len(frameBytes) > MaxRuntimeWorktreeFrameBytes {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return runtimeWorktreeFail(stderr, err)
@@ -184,10 +191,14 @@ func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
 		return runtimeWorktreeFail(stderr, errors.New("runtime worktree frame is invalid"))
 	}
 	frame, err := decodeRuntimeWorktreeFrame(frameBytes, operation)
-	clear(frameBytes)
 	if err != nil {
 		return runtimeWorktreeFail(stderr, err)
 	}
+	defer func() {
+		clear(frame.current)
+		clear(frame.baseline)
+		frame = runtimeWorktreeFrame{}
+	}()
 	if err := transitionCheck(ctx, budget); err != nil {
 		return runtimeWorktreeFail(stderr, err)
 	}
@@ -222,16 +233,27 @@ func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
 		switch operation {
 		case "attach":
 			var attached runtimeAttachCredential
-			release := frame.mode == "release"
-			attached, err = runtime.Attach(ctx, credential, frame.operationID, frame.current, release)
-			if release && errors.Is(err, worktree.ErrNeedsReconcile) {
+			mode := runtimeAttachMode(frame.mode)
+			attached, err = runtime.Attach(ctx, credential, runtimeAttachRequest{
+				mode: mode, operationID: frame.operationID, current: frame.current,
+				mutation: worktree.WorkflowMutationRequest{
+					Kind:   worktree.WorkflowMutationKind(frame.mutationVerb),
+					Create: frame.mutationCreate == "1", Branch: frame.mutationBranch,
+				},
+			})
+			if mode == runtimeAttachRelease && errors.Is(err, worktree.ErrNeedsReconcile) {
 				reply, err = []byte("ZPWL 1 reconcile\n"), nil
 				break
 			}
 			if err == nil {
-				if release {
+				switch {
+				case attached.mode != mode:
+					err = errors.New("runtime worktree attach reply mode is invalid")
+				case mode == runtimeAttachRelease:
 					reply = []byte("ZPWL 1\n")
-				} else {
+				case mode == runtimeAttachMutate || mode == runtimeAttachMutationResult:
+					reply, err = encodeRuntimeMutationResult(attached.mutation)
+				default:
 					reply, err = encodeRuntimeAttachResult(attached.result)
 				}
 			}
@@ -392,9 +414,6 @@ func decodeRuntimeWorktreeFrame(encoded []byte, operation string) (runtimeWorktr
 		if tag < previousTag || (seen[tag] && tag != worktreeRecordBaseline && tag != worktreeRecordCurrent) {
 			return runtimeWorktreeFrame{}, errors.New("runtime worktree frame is invalid")
 		}
-		if tag != worktreeRecordOperation && tag != worktreeRecordMode && tag != worktreeRecordShellID && tag != worktreeRecordCapability && tag != worktreeRecordOperationID && tag != worktreeRecordRevision && tag != worktreeRecordToken && tag != worktreeRecordIdentityKind && tag != worktreeRecordIdentityName && tag != worktreeRecordApplyName && tag != worktreeRecordReverseName && tag != worktreeRecordBaseline && tag != worktreeRecordCurrent && tag != worktreeRecordFinal {
-			return runtimeWorktreeFrame{}, errors.New("runtime worktree frame is invalid")
-		}
 		if offset+length >= len(encoded) || encoded[offset+length] != '\n' {
 			return runtimeWorktreeFrame{}, errors.New("runtime worktree frame is invalid")
 		}
@@ -423,6 +442,10 @@ func decodeRuntimeWorktreeFrame(encoded []byte, operation string) (runtimeWorktr
 }
 
 func (frame *runtimeWorktreeFrame) accept(tag int, payload []byte) error {
+	if tag == worktreeRecordCapability {
+		frame.capability = payload
+		return nil
+	}
 	value := string(payload)
 	switch tag {
 	case worktreeRecordOperation:
@@ -431,8 +454,6 @@ func (frame *runtimeWorktreeFrame) accept(tag int, payload []byte) error {
 		frame.mode = value
 	case worktreeRecordShellID:
 		frame.shellID = value
-	case worktreeRecordCapability:
-		frame.capability = value
 	case worktreeRecordOperationID:
 		frame.operationID = value
 	case worktreeRecordRevision:
@@ -447,6 +468,12 @@ func (frame *runtimeWorktreeFrame) accept(tag int, payload []byte) error {
 		frame.applyName = value
 	case worktreeRecordReverseName:
 		frame.reverseName = value
+	case worktreeRecordMutationVerb:
+		frame.mutationVerb = value
+	case worktreeRecordMutationCreate:
+		frame.mutationCreate = value
+	case worktreeRecordMutationBranch:
+		frame.mutationBranch = value
 	case worktreeRecordBaseline:
 		frame.baseline = append(frame.baseline, payload...)
 	case worktreeRecordCurrent:
@@ -490,10 +517,16 @@ func (frame runtimeWorktreeFrame) validateShape(seen map[int]bool) error {
 			return nil
 		}
 		tags := append(credentialTags, worktreeRecordMode)
-		switch frame.mode {
-		case "commit":
+		switch runtimeAttachMode(frame.mode) {
+		case runtimeAttachCommit:
 			tags = append(tags, worktreeRecordCurrent)
-		case "release":
+		case runtimeAttachRelease:
+		case runtimeAttachMutate, runtimeAttachMutationResult:
+			tags = append(tags, worktreeRecordMutationVerb, worktreeRecordMutationCreate, worktreeRecordMutationBranch)
+			if (frame.mutationCreate != "0" && frame.mutationCreate != "1") ||
+				!validRuntimeMutation(worktree.WorkflowMutationKind(frame.mutationVerb), frame.mutationBranch, frame.mutationCreate == "1") {
+				return errors.New("runtime worktree frame is invalid")
+			}
 		default:
 			return errors.New("runtime worktree frame is invalid")
 		}
@@ -523,7 +556,9 @@ func (frame runtimeWorktreeFrame) validateShape(seen map[int]bool) error {
 	default:
 		return errors.New("runtime worktree frame is invalid")
 	}
-	if frame.operationID == "" || (frame.mode != "release" && len(frame.current) == 0) {
+	needsSnapshot := frame.operation != "attach" || runtimeAttachMode(frame.mode) == runtimeAttachCommit
+	if !worktreeShellIDRE.MatchString(frame.operationID) || len(frame.operationID) > model.MaxResolutionTokenBytes ||
+		(needsSnapshot && len(frame.current) == 0) {
 		return errors.New("runtime worktree frame is invalid")
 	}
 	return nil
@@ -556,26 +591,41 @@ func parseCanonicalUint64(raw string, allowZero bool) (uint64, error) {
 	return value, nil
 }
 
-func runtimeWorktreeCredential(shellID, encodedCapability string) (model.ShellCredential, error) {
+func runtimeWorktreeCredential(shellID string, encodedCapability []byte) (model.ShellCredential, error) {
 	if len(shellID) != 64 || strings.ToLower(shellID) != shellID {
 		return model.ShellCredential{}, errors.New("runtime worktree credential is invalid")
 	}
 	if _, err := hex.DecodeString(shellID); err != nil {
 		return model.ShellCredential{}, errors.New("runtime worktree credential is invalid")
 	}
-	if len(encodedCapability) != model.ShellCapabilityBytes*2 || strings.ToLower(encodedCapability) != encodedCapability {
+	if len(encodedCapability) != model.ShellCapabilityBytes*2 || bytes.ContainsAny(encodedCapability, "ABCDEF") {
 		return model.ShellCredential{}, errors.New("runtime worktree credential is invalid")
 	}
-	raw, err := hex.DecodeString(encodedCapability)
+	var raw [model.ShellCapabilityBytes]byte
+	defer clear(raw[:])
+	_, err := hex.Decode(raw[:], encodedCapability)
 	if err != nil {
 		return model.ShellCredential{}, errors.New("runtime worktree credential is invalid")
 	}
-	capability, err := model.NewShellCapability(raw)
-	clear(raw)
+	capability, err := model.NewShellCapability(raw[:])
 	if err != nil {
 		return model.ShellCredential{}, errors.New("runtime worktree credential is invalid")
 	}
 	return model.ShellCredential{ShellID: shellID, Capability: capability}, nil
+}
+
+func encodeRuntimeMutationResult(result worktree.WorkflowMutationResult) ([]byte, error) {
+	if result.Committed != (result.Revision != 0) {
+		return nil, errors.New("runtime worktree mutation reply is invalid")
+	}
+	committed, recovery := 0, 0
+	if result.Committed {
+		committed = 1
+	}
+	if result.RecoveryRequired {
+		recovery = 1
+	}
+	return fmt.Appendf(nil, "ZPWM 1 %d %d %d\n", committed, recovery, result.Revision), nil
 }
 
 func allocateRuntimeWorktreeCredential() ([]byte, error) {

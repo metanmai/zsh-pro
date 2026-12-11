@@ -9,7 +9,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 
 	"zsh-pro/core/cli"
 	"zsh-pro/core/model"
@@ -196,6 +198,14 @@ func (authority *compositionWorktree) ResetHard(ctx context.Context) error {
 	return service.ResetHard(ctx)
 }
 
+func (authority *compositionWorktree) ExecuteCommandWorkflowMutation(ctx context.Context, request worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error) {
+	service, _, err := authority.bind()
+	if err != nil {
+		return worktree.WorkflowMutationResult{}, err
+	}
+	return service.ExecuteCommandWorkflowMutation(ctx, request)
+}
+
 func (authority *compositionWorktree) SetAutoApplyDefault(ctx context.Context, enabled bool) error {
 	service, _, err := authority.bind()
 	if err != nil {
@@ -259,7 +269,15 @@ func storeInitializerFor(cliStore *store.Store, canonicalRoot string, constructi
 }
 
 func main() {
-	os.Exit(newCLI().Run(os.Args[1:], os.Stdout, os.Stderr))
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "checkout" || args[0] == "reset" ||
+		len(args) > 1 && args[0] == "runtime" && args[1] == "worktree") {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := newCLI().RunContext(ctx, args, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
+	os.Exit(newCLI().Run(args, os.Stdout, os.Stderr))
 }
 
 func newCLI() *cli.CLI {
@@ -303,7 +321,10 @@ func newCLI() *cli.CLI {
 		}
 		return boundStore, boundStore.RuntimeSecretResolver(), nil
 	})
-	runtimeWorktreeFactory := cli.NewRuntimeWorktreeFactory(provider, provider, provider)
+	runtimeWorktreeFactory := cli.NewRuntimeWorktreeFactory(provider, provider, provider, func(root *cli.RuntimeRoot) (worktree.Repository, error) {
+		repository, vaultParent := root.Files()
+		return store.NewRuntime(repository, vaultParent, provider)
+	})
 	worktreeAuthority := newCompositionWorktree(storeRoot, cliStore, provider, runtimeWorktreeFactory, storeErr)
 
 	return cli.NewWithStoreInitializerAndWorktree(

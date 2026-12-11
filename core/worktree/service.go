@@ -30,6 +30,7 @@ var (
 	ErrAcknowledgeMismatch        = errors.New("worktree acknowledgement does not match pending state")
 	ErrWorktreeDirty              = errors.New("worktree has uncommitted changes")
 	ErrWorkflowUnavailable        = errors.New("worktree workflow is unavailable")
+	ErrMutationNotCommitted       = errors.New("worktree mutation did not commit")
 )
 
 // Repository is the exact Git boundary required by the shared worktree
@@ -206,6 +207,15 @@ func (s *Service) ExecuteWorkflowMutation(ctx context.Context, request WorkflowM
 	return s.workflowMutation(ctx, request, false, false)
 }
 
+// ExecuteCommandWorkflowMutation uses command authority and returns the
+// durable outcome for a standalone checkout or reset.
+func (s *Service) ExecuteCommandWorkflowMutation(ctx context.Context, request WorkflowMutationRequest) (WorkflowMutationResult, error) {
+	if request.OperationID != "" || request.Credential != (model.ShellCredential{}) {
+		return WorkflowMutationResult{}, ErrUnauthorized
+	}
+	return s.workflowMutation(ctx, request, true, false)
+}
+
 func (s *Service) RecoverWorkflowMutation(ctx context.Context, request WorkflowMutationRequest) (WorkflowMutationResult, error) {
 	return s.workflowMutation(ctx, request, false, true)
 }
@@ -297,6 +307,9 @@ func (s *Service) workflowMutation(ctx context.Context, request WorkflowMutation
 			baseOID := state.BaseOID
 			targetOID, err := s.prepareMutation(ctx, &state, request)
 			if err != nil {
+				if !command {
+					return errors.Join(ErrMutationNotCommitted, err)
+				}
 				return err
 			}
 			target, err := s.readMutationTarget(ctx, targetOID)

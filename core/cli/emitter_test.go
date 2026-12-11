@@ -40,6 +40,16 @@ func (s *runtimeServiceSpy) Release(context.Context, model.ShellCredential, stri
 	return nil
 }
 
+func (s *runtimeServiceSpy) ExecuteWorkflowMutation(_ context.Context, request worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error) {
+	s.remember("mutate", request.Credential)
+	return worktree.WorkflowMutationResult{Committed: true, Revision: 7}, nil
+}
+
+func (s *runtimeServiceSpy) RecoverWorkflowMutation(_ context.Context, request worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error) {
+	s.remember("mutation-result", request.Credential)
+	return worktree.WorkflowMutationResult{Committed: true, Revision: 7}, nil
+}
+
 func (s *runtimeServiceSpy) Attach(_ context.Context, request model.AttachRequest) (model.AttachResult, error) {
 	s.remember("Attach", request.Credential)
 	return model.AttachResult{Revision: 1, Attached: true}, nil
@@ -120,6 +130,121 @@ func TestRuntimeMutationFactoryBindsDescriptorRepository(t *testing.T) {
 	constructor := reflect.TypeOf(NewRuntimeWorktreeFactory)
 	if constructor.NumIn() != 4 {
 		t.Fatal("runtime worktree factory lacks a descriptor-bound repository constructor")
+	}
+	ctx := context.Background()
+	path := runtimeWorktreeTestRoot(t)
+	provider := zsh.Provider{}
+	repo, err := store.New(path, provider, runtimeRaceVaultSeeder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base, err := repo.ResolveWorktreeRevision(ctx, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := model.NewCommittedWorktree(model.Profile{}, model.LiveProjection{})
+	commit, err := repo.CommitWorktree(ctx, "main", base, document, "descriptor mutation fixture")
+	if err != nil || !commit.Committed {
+		t.Fatalf("fixture commit = (%#v, %v)", commit, err)
+	}
+	state, err := worktree.OpenStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	service, err := worktree.NewService(state, worktree.NewRegistry(provider), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Materialize(ctx, "main", commit.OID, document); err != nil {
+		t.Fatal(err)
+	}
+	root, err := secureRuntimeRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	factory := NewRuntimeWorktreeFactory(provider, provider, provider, testRuntimeRepository)
+	bound, closer, err := factory.Bind(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closer.Close() }()
+	renamed := path + "-authenticated"
+	if err := os.Rename(path, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credential := runtimeTestCredential(t)
+	attached, err := bound.Attach(ctx, credential, runtimeAttachRequest{
+		mode: runtimeAttachCommit, operationID: "attach-descriptor", current: []byte("ZP_LIVE_SNAPSHOT\x001\x00E\x00"),
+	})
+	if err != nil || !attached.result.Attached {
+		t.Fatalf("descriptor attachment failed: %v", err)
+	}
+	request := runtimeAttachRequest{mode: runtimeAttachMutate, operationID: "create-descriptor",
+		mutation: worktree.WorkflowMutationRequest{Kind: worktree.MutationCheckout, Create: true, Branch: "descriptor-branch"},
+	}
+	want := worktree.WorkflowMutationResult{Committed: true, Revision: attached.result.Revision}
+	mutated, err := bound.Attach(ctx, credential, request)
+	if err != nil || mutated.mutation != want {
+		t.Fatalf("descriptor mutation = (%#v, %v), want %#v", mutated.mutation, err, want)
+	}
+	request.mode = runtimeAttachMutationResult
+	recovered, err := bound.Attach(ctx, credential, request)
+	if err != nil || recovered.mutation != want {
+		t.Fatalf("descriptor recovery = (%#v, %v), want %#v", recovered.mutation, err, want)
+	}
+	other := credential
+	other.ShellID = "other-shell"
+	if _, err := bound.Attach(ctx, other, runtimeAttachRequest{
+		mode: runtimeAttachCommit, operationID: "attach-other", current: []byte("ZP_LIVE_SNAPSHOT\x001\x00E\x00"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []runtimeAttachMode{runtimeAttachMutate, runtimeAttachMutationResult} {
+		replay := request
+		replay.mode, replay.mutation.Branch = mode, "wrong-branch-canary"
+		if result, err := bound.Attach(ctx, credential, replay); !errors.Is(err, worktree.ErrOperationReplay) || result.mutation.Committed {
+			t.Fatalf("mismatched %s replay = (%#v, %v)", mode, result.mutation, err)
+		}
+	}
+	wrongCapability, err := model.NewShellCapability(bytes.Repeat([]byte{0xde}, model.ShellCapabilityBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []model.ShellCredential{
+		{ShellID: credential.ShellID, Capability: wrongCapability},
+		{ShellID: "unknown-shell", Capability: credential.Capability},
+	} {
+		if result, err := bound.Attach(ctx, item, request); !errors.Is(err, worktree.ErrUnauthorized) || result.mutation.Committed {
+			t.Fatalf("unauthorized recovery = (%#v, %v)", result.mutation, err)
+		}
+	}
+	guessed := request
+	guessed.operationID = "guessed-descriptor"
+	for _, check := range []struct {
+		request    runtimeAttachRequest
+		credential model.ShellCredential
+	}{{request, other}, {guessed, credential}} {
+		if result, err := bound.Attach(ctx, check.credential, check.request); err != nil || result.mutation != (worktree.WorkflowMutationResult{}) {
+			t.Fatalf("unknown receipt lookup = (%#v, %v)", result.mutation, err)
+		}
+	}
+	original, err := store.New(renamed, provider, runtimeRaceVaultSeeder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oid, err := original.ResolveWorktreeRevision(ctx, "descriptor-branch"); err != nil || oid != commit.OID {
+		t.Fatalf("authenticated repository branch = (%q, %v)", oid, err)
+	}
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+		t.Fatalf("runtime repository touched replacement path: %v, %v", entries, err)
 	}
 }
 
@@ -206,7 +331,7 @@ func TestRuntimeWorktreeForwardsCredentialUnchangedAndKeepsSourcePrivate(t *test
 		},
 	}
 	ctx := context.Background()
-	attachResponse, err := runtime.Attach(ctx, credential, "attach-08", []byte("before"), false)
+	attachResponse, err := runtime.Attach(ctx, credential, runtimeAttachRequest{mode: runtimeAttachCommit, operationID: "attach-08", current: []byte("before")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +435,7 @@ func TestRuntimeWorktreeFactoryBindsCanonicalDescriptorAndOwnsOnlyDuplicate(t *t
 	}
 	runtimeRoot := &RuntimeRoot{repository: repository}
 	t.Cleanup(func() { _ = runtimeRoot.Close() })
-	factory := NewRuntimeWorktreeFactory(zsh.Provider{}, zsh.Provider{}, zsh.Provider{})
+	factory := NewRuntimeWorktreeFactory(zsh.Provider{}, zsh.Provider{}, zsh.Provider{}, testRuntimeRepository)
 	bound, closer, err := factory.Bind(runtimeRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +452,7 @@ func TestRuntimeWorktreeFactoryBindsCanonicalDescriptorAndOwnsOnlyDuplicate(t *t
 		t.Fatal(err)
 	}
 	emptyFrame := []byte("ZP_LIVE_SNAPSHOT\x001\x00E\x00")
-	response, err := bound.Attach(context.Background(), runtimeTestCredential(t), "descriptor-attach-08", emptyFrame, false)
+	response, err := bound.Attach(context.Background(), runtimeTestCredential(t), runtimeAttachRequest{mode: runtimeAttachCommit, operationID: "descriptor-attach-08", current: emptyFrame})
 	if err != nil {
 		t.Fatalf("bound runtime followed replaced path instead of authenticated descriptor: %v", err)
 	}
@@ -381,14 +506,20 @@ func TestRuntimeWorktreeFactoryRejectsMissingOrTypedNilDependencies(t *testing.T
 	root := &RuntimeRoot{}
 	for _, factory := range []RuntimeWorktreeFactory{
 		{},
-		NewRuntimeWorktreeFactory(nilDecoder, zsh.Provider{}, zsh.Provider{}),
-		NewRuntimeWorktreeFactory(zsh.Provider{}, nilEmitter, zsh.Provider{}),
-		NewRuntimeWorktreeFactory(zsh.Provider{}, zsh.Provider{}, nilPolicy),
+		NewRuntimeWorktreeFactory(nilDecoder, zsh.Provider{}, zsh.Provider{}, testRuntimeRepository),
+		NewRuntimeWorktreeFactory(zsh.Provider{}, nilEmitter, zsh.Provider{}, testRuntimeRepository),
+		NewRuntimeWorktreeFactory(zsh.Provider{}, zsh.Provider{}, nilPolicy, testRuntimeRepository),
+		NewRuntimeWorktreeFactory(zsh.Provider{}, zsh.Provider{}, zsh.Provider{}, nil),
 	} {
 		if runtime, closer, err := factory.Bind(root); err == nil || runtime != nil || closer != nil {
 			t.Fatalf("invalid factory escaped: runtime=%#v closer=%#v err=%v", runtime, closer, err)
 		}
 	}
+}
+
+func testRuntimeRepository(root *RuntimeRoot) (worktree.Repository, error) {
+	repository, vaultParent := root.Files()
+	return store.NewRuntime(repository, vaultParent, zsh.Provider{})
 }
 
 const transitionProfileA = `

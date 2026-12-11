@@ -82,6 +82,11 @@ func newCLIWithWorktree(p shell.Provider, s Store, e Emitter, initializer StoreI
 // Run executes a command. Exit codes: 0 clean, 1 runtime error, 2 usage,
 // 3 actionable.
 func (c *CLI) Run(args []string, stdout, stderr io.Writer) int {
+	return c.RunContext(context.Background(), args, stdout, stderr)
+}
+
+// RunContext passes the caller's cancellation to worktree commands.
+func (c *CLI) RunContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprintln(stderr, "usage: zsh-pro analyze [path] [--json]")
 		return int(model.ExitUsageErr)
@@ -119,18 +124,18 @@ func (c *CLI) Run(args []string, stdout, stderr io.Writer) int {
 		return c.runList(stdout, stderr)
 	case "status":
 		if c.worktreeReader != nil {
-			return c.runWorktree(args, stdout, stderr)
+			return c.runWorktree(ctx, args, stdout, stderr)
 		}
 		if len(args) != 1 {
 			return noArgumentUsage(stderr, args[0])
 		}
 		return c.runStatus(stdout, stderr)
 	case "diff", "commit", "branch", "checkout", "reset", "config":
-		return c.runWorktree(args, stdout, stderr)
+		return c.runWorktree(ctx, args, stdout, stderr)
 	case "emit":
 		return c.runEmit(args[1:], stdout, stderr)
 	case "runtime":
-		return c.runRuntime(args[1:], stdout, stderr)
+		return c.runRuntime(ctx, args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "zsh-pro: unknown command %q\n", args[0])
 		return int(model.ExitUsageErr)

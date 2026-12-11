@@ -40,7 +40,7 @@ func TestMainWorktreeCompositionContract(t *testing.T) {
 		"worktree.OpenStateStore(",
 		"worktree.NewRegistry(provider)",
 		"worktree.NewService(",
-		"cli.NewRuntimeWorktreeFactory(provider, provider, provider)",
+		"cli.NewRuntimeWorktreeFactory(provider, provider, provider,",
 		"BindRuntimeWorktree(root *cli.RuntimeRoot)",
 		"authority.runtimeFactory.Bind(root)",
 		"cli.NewWithStoreInitializerAndWorktree(",

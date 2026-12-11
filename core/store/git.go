@@ -681,14 +681,10 @@ func validGitObjectID(value string) bool {
 // Lstat, and an existing leaf is opened O_NOFOLLOW and required to contain one
 // direct object ID rather than symbolic-ref metadata.
 func (g gitRunner) validateDirectRef(ref validatedHeadRef) error {
-	if !ref.valid() || g.runtimeRoot != nil {
+	if !ref.valid() {
 		return ErrGitCommand
 	}
-	rootInfo, err := os.Lstat(g.repoDir)
-	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
-		return ErrGitCommand
-	}
-	root, err := os.OpenRoot(g.repoDir)
+	root, err := g.openVerifiedRoot()
 	if err != nil {
 		return ErrGitCommand
 	}
@@ -737,6 +733,38 @@ func (g gitRunner) validateDirectRef(ref validatedHeadRef) error {
 		}
 	}
 	return nil
+}
+
+// openVerifiedRoot anchors direct filesystem operations to the same
+// repository as the Git subprocess. Confirm the opened directory identity
+// before using it, including on platforms where resolving a descriptor
+// yields a pathname.
+func (g gitRunner) openVerifiedRoot() (*os.Root, error) {
+	directory := g.repoDir
+	var expected os.FileInfo
+	var err error
+	if g.runtimeRoot != nil {
+		expected, err = g.runtimeRoot.Stat()
+		if err != nil || !expected.IsDir() {
+			return nil, ErrGitCommand
+		}
+		directory, err = runtimeGitWorkingDirectory(g.runtimeRoot)
+	} else {
+		expected, err = os.Lstat(directory)
+	}
+	if err != nil || !expected.IsDir() || expected.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrGitCommand
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, ErrGitCommand
+	}
+	current, err := root.Stat(".")
+	if err != nil || !os.SameFile(expected, current) {
+		_ = root.Close()
+		return nil, ErrGitCommand
+	}
+	return root, nil
 }
 
 func validatePackedRefsEntry(root *os.Root) error {

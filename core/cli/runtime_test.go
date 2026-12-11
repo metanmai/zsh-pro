@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,26 @@ func TestRuntimeMutationFrameRejectsMalformedReplayedAndForeignAuthority(t *test
 			if _, err := decodeRuntimeWorktreeFrame(input, "attach"); err == nil {
 				t.Errorf("accepted malformed %s frame %d", mode, i)
 			}
+		}
+	}
+	provider := zsh.Provider{}
+	service := &runtimeServiceSpy{}
+	authority := &runtimeTestAuthority{runtime: &runtimeWorktreeAdapter{
+		service: service, decoder: provider, emitter: provider,
+	}}
+	program := NewWithWorktree(provider, nil, nil, authority, nil)
+	root := runtimeWorktreeTestRoot(t)
+	for _, mode := range []string{"mutate", "mutation-result"} {
+		valid[1].payload = []byte(mode)
+		frame := runtimeTestFrame(t, valid...)
+		code, stdout, stderr := runRuntimeWorktreeWithStdin(t, program, root, frame, "attach")
+		if code != 0 || stdout != "ZPWM 1 1 0 7\n" || stderr != "" {
+			t.Fatalf("%s reply = (%d, %q, %q)", mode, code, stdout, stderr)
+		}
+		credential := service.credentials[mode]
+		raw, present := credential.Capability.Bytes()
+		if credential.ShellID != string(valid[2].payload) || !present || hex.EncodeToString(raw[:]) != string(valid[3].payload) {
+			t.Fatalf("%s did not forward the original credential", mode)
 		}
 	}
 }
@@ -714,11 +735,11 @@ type runtimeTestWorktree struct {
 	release        bool
 }
 
-func (runtime *runtimeTestWorktree) Attach(_ context.Context, credential model.ShellCredential, operationID string, frame []byte, release bool) (runtimeAttachCredential, error) {
+func (runtime *runtimeTestWorktree) Attach(_ context.Context, credential model.ShellCredential, request runtimeAttachRequest) (runtimeAttachCredential, error) {
 	runtime.attachCalls++
-	runtime.release = release
-	runtime.credential, runtime.operationID, runtime.frame = credential, operationID, append([]byte(nil), frame...)
-	return runtimeAttachCredential{result: model.AttachResult{Revision: 1, Attached: true}, credential: credential}, nil
+	runtime.release = request.mode == runtimeAttachRelease
+	runtime.credential, runtime.operationID, runtime.frame = credential, request.operationID, append([]byte(nil), request.current...)
+	return runtimeAttachCredential{mode: request.mode, result: model.AttachResult{Revision: 1, Attached: true}, credential: credential}, nil
 }
 func (runtime *runtimeTestWorktree) Publish(context.Context, model.ShellCredential, string, uint64, model.LiveSnapshot, []byte) (model.PublishResult, error) {
 	runtime.publishCalls++

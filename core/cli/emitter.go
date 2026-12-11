@@ -33,8 +33,26 @@ type runtimePatchPayload struct {
 }
 
 type runtimeAttachCredential struct {
+	mode       runtimeAttachMode
 	result     model.AttachResult
 	credential model.ShellCredential
+	mutation   worktree.WorkflowMutationResult
+}
+
+type runtimeAttachMode string
+
+const (
+	runtimeAttachCommit         runtimeAttachMode = "commit"
+	runtimeAttachRelease        runtimeAttachMode = "release"
+	runtimeAttachMutate         runtimeAttachMode = "mutate"
+	runtimeAttachMutationResult runtimeAttachMode = "mutation-result"
+)
+
+type runtimeAttachRequest struct {
+	mode        runtimeAttachMode
+	operationID string
+	current     []byte
+	mutation    worktree.WorkflowMutationRequest
 }
 
 // RuntimeTransitionEmitter is consumer-owned; concrete shells implement this
@@ -46,7 +64,7 @@ type RuntimeTransitionEmitter interface {
 // RuntimeWorktree is deliberately limited to the five credential-bearing
 // shell runtime operations.
 type RuntimeWorktree interface {
-	Attach(context.Context, model.ShellCredential, string, []byte, bool) (runtimeAttachCredential, error)
+	Attach(context.Context, model.ShellCredential, runtimeAttachRequest) (runtimeAttachCredential, error)
 	Publish(context.Context, model.ShellCredential, string, uint64, model.LiveSnapshot, []byte) (model.PublishResult, error)
 	Prepare(context.Context, model.ShellCredential, string, uint64, []byte, string, string) (runtimePatchPayload, error)
 	Acknowledge(context.Context, model.ShellCredential, string, uint64, uint64, []byte) (model.AcknowledgeResult, error)
@@ -56,6 +74,8 @@ type RuntimeWorktree interface {
 type runtimeWorktreeService interface {
 	Attach(context.Context, model.AttachRequest) (model.AttachResult, error)
 	Release(context.Context, model.ShellCredential, string) error
+	ExecuteWorkflowMutation(context.Context, worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error)
+	RecoverWorkflowMutation(context.Context, worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error)
 	Publish(context.Context, model.PublishRequest) (model.PublishResult, error)
 	PreparePull(context.Context, model.PreparePullRequest) (model.PreparePullResult, error)
 	Acknowledge(context.Context, model.AcknowledgeRequest) (model.AcknowledgeResult, error)
@@ -78,29 +98,27 @@ type runtimeStateResolutionTokenSource struct {
 }
 
 type runtimeStateStoreConstructor func(*os.File) (*worktree.StateStore, error)
-type runtimeServiceConstructor func(*worktree.StateStore, *worktree.Registry) (runtimeWorktreeService, error)
+type runtimeRepositoryConstructor func(*RuntimeRoot) (worktree.Repository, error)
 
 // RuntimeWorktreeFactory retains constructors and shell policy only. Bind is
 // the first point at which an authenticated RuntimeRoot becomes a StateStore,
 // Registry, Service, and operation-scoped adapter.
 type RuntimeWorktreeFactory struct {
-	decoder    shell.LiveSnapshotDecoder
-	emitter    RuntimeTransitionEmitter
-	policy     shell.LiveSecretPolicy
-	newState   runtimeStateStoreConstructor
-	newService runtimeServiceConstructor
+	decoder       shell.LiveSnapshotDecoder
+	emitter       RuntimeTransitionEmitter
+	policy        shell.LiveSecretPolicy
+	newState      runtimeStateStoreConstructor
+	newRepository runtimeRepositoryConstructor
 }
 
 // NewRuntimeWorktreeFactory configures late descriptor-bound worktree wiring.
-func NewRuntimeWorktreeFactory(decoder shell.LiveSnapshotDecoder, emitter RuntimeTransitionEmitter, policy shell.LiveSecretPolicy) RuntimeWorktreeFactory {
+func NewRuntimeWorktreeFactory(decoder shell.LiveSnapshotDecoder, emitter RuntimeTransitionEmitter, policy shell.LiveSecretPolicy, newRepository runtimeRepositoryConstructor) RuntimeWorktreeFactory {
 	return RuntimeWorktreeFactory{
-		decoder:  decoder,
-		emitter:  emitter,
-		policy:   policy,
-		newState: worktree.NewStateStoreFromAuthenticatedRoot,
-		newService: func(store *worktree.StateStore, registry *worktree.Registry) (runtimeWorktreeService, error) {
-			return worktree.NewService(store, registry)
-		},
+		decoder:       decoder,
+		emitter:       emitter,
+		policy:        policy,
+		newState:      worktree.NewStateStoreFromAuthenticatedRoot,
+		newRepository: newRepository,
 	}
 }
 
@@ -108,7 +126,7 @@ func NewRuntimeWorktreeFactory(decoder shell.LiveSnapshotDecoder, emitter Runtim
 // store. The returned closer owns only that duplicate; RuntimeRoot remains
 // caller-owned and is never closed here.
 func (factory RuntimeWorktreeFactory) Bind(root *RuntimeRoot) (RuntimeWorktree, io.Closer, error) {
-	if root == nil || isNilLike(factory.decoder) || isNilLike(factory.emitter) || isNilLike(factory.policy) || factory.newState == nil || factory.newService == nil {
+	if root == nil || isNilLike(factory.decoder) || isNilLike(factory.emitter) || isNilLike(factory.policy) || factory.newState == nil || factory.newRepository == nil {
 		return nil, nil, errors.New("runtime worktree factory is not configured")
 	}
 	repository, _ := root.Files()
@@ -119,7 +137,12 @@ func (factory RuntimeWorktreeFactory) Bind(root *RuntimeRoot) (RuntimeWorktree, 
 	if err != nil {
 		return nil, nil, err
 	}
-	service, err := factory.newService(state, worktree.NewRegistry(factory.policy))
+	repo, err := factory.newRepository(root)
+	if err != nil || isNilLike(repo) {
+		_ = state.Close()
+		return nil, nil, errors.New("runtime worktree repository is unavailable")
+	}
+	service, err := worktree.NewService(state, worktree.NewRegistry(factory.policy), repo)
 	if err != nil {
 		_ = state.Close()
 		return nil, nil, err
@@ -132,26 +155,75 @@ func (factory RuntimeWorktreeFactory) Bind(root *RuntimeRoot) (RuntimeWorktree, 
 	}, state, nil
 }
 
-func (runtime *runtimeWorktreeAdapter) Attach(ctx context.Context, credential model.ShellCredential, operationID string, frame []byte, release bool) (runtimeAttachCredential, error) {
+func (runtime *runtimeWorktreeAdapter) Attach(ctx context.Context, credential model.ShellCredential, request runtimeAttachRequest) (runtimeAttachCredential, error) {
 	if err := runtime.ready(); err != nil {
 		return runtimeAttachCredential{}, err
 	}
-	if release {
-		return runtimeAttachCredential{}, runtime.service.Release(ctx, credential, operationID)
+	response := runtimeAttachCredential{mode: request.mode}
+	invalid := errors.New("invalid runtime attach envelope")
+	mutation := request.mutation
+	if mutation.OperationID != "" || mutation.Credential != (model.ShellCredential{}) {
+		return runtimeAttachCredential{}, invalid
 	}
-	snapshot, err := runtime.decoder.DecodeLiveSnapshot(frame)
+	switch request.mode {
+	case runtimeAttachRelease:
+		if len(request.current) != 0 || mutation != (worktree.WorkflowMutationRequest{}) {
+			return runtimeAttachCredential{}, invalid
+		}
+		return response, runtime.service.Release(ctx, credential, request.operationID)
+	case runtimeAttachMutate, runtimeAttachMutationResult:
+		if len(request.current) != 0 || !validRuntimeMutation(mutation.Kind, mutation.Branch, mutation.Create) {
+			return runtimeAttachCredential{}, invalid
+		}
+		mutation.OperationID, mutation.Credential = request.operationID, credential
+		var err error
+		if request.mode == runtimeAttachMutate {
+			response.mutation, err = runtime.service.ExecuteWorkflowMutation(ctx, mutation)
+		} else {
+			response.mutation, err = runtime.service.RecoverWorkflowMutation(ctx, mutation)
+		}
+		// Only an authenticated request can receive mutation truth. A
+		// rejected execute may be a clean noncommit (for example, dirty
+		// checkout), whereas an unexpected recovery error stays pending.
+		if errors.Is(err, worktree.ErrRecoveryRequired) && response.mutation.RecoveryRequired {
+			return response, nil
+		}
+		if request.mode == runtimeAttachMutate && errors.Is(err, worktree.ErrMutationNotCommitted) {
+			return response, nil
+		}
+		return response, err
+	case runtimeAttachCommit:
+		if len(request.current) == 0 || mutation != (worktree.WorkflowMutationRequest{}) {
+			return runtimeAttachCredential{}, invalid
+		}
+	default:
+		return runtimeAttachCredential{}, invalid
+	}
+	snapshot, err := runtime.decoder.DecodeLiveSnapshot(request.current)
 	if err != nil {
 		return runtimeAttachCredential{}, err
 	}
 	result, err := runtime.service.Attach(ctx, model.AttachRequest{
-		OperationID: operationID,
+		OperationID: request.operationID,
 		Credential:  credential,
 		Initial:     snapshot,
 	})
 	if err != nil {
 		return runtimeAttachCredential{}, err
 	}
-	return runtimeAttachCredential{result: result, credential: credential}, nil
+	response.result, response.credential = result, credential
+	return response, nil
+}
+
+func validRuntimeMutation(kind worktree.WorkflowMutationKind, branch string, create bool) bool {
+	switch kind {
+	case worktree.MutationCheckout:
+		return validWorktreeBranch(branch)
+	case worktree.MutationResetHard:
+		return branch == "" && !create
+	default:
+		return false
+	}
 }
 
 func (runtime *runtimeWorktreeAdapter) Publish(ctx context.Context, credential model.ShellCredential, operationID string, acknowledgedRevision uint64, baseline model.LiveSnapshot, frame []byte) (model.PublishResult, error) {
