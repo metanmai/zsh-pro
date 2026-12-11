@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,7 +46,8 @@ type gitRunner struct {
 	// inherits it as fd 3 with a relative GIT_DIR. The resulting working
 	// directory preserves the authenticated object even if its old pathname is
 	// replaced meanwhile.
-	runtimeRoot *os.File
+	runtimeRoot       *os.File
+	runtimeExecutable func(context.Context) string
 
 	// Candidate runners use a transaction-private index and object directory.
 	// The alternate object directory is always the authenticated bare store's
@@ -384,10 +386,28 @@ func newRuntimeGitRunner(root *os.File) (gitRunner, error) {
 	if root == nil {
 		return gitRunner{}, ErrGitCommand
 	}
-	if _, err := exec.LookPath("git"); err != nil {
+	path, err := exec.LookPath("git")
+	if err != nil {
 		return gitRunner{}, ErrGitAbsent
 	}
-	return gitRunner{repoDir: ".", runtimeRoot: root}, nil
+	runner := gitRunner{repoDir: ".", runtimeRoot: root}
+	if runtime.GOOS == "darwin" && path == "/usr/bin/git" {
+		// Apple's launcher resolves the active developer tools on each exec.
+		// Resolve it once when this operation first needs Git. Ordinary shell
+		// hooks never need to start either xcrun or Git.
+		var once sync.Once
+		runner.runtimeExecutable = func(ctx context.Context) string {
+			once.Do(func() {
+				out, err := exec.CommandContext(ctx, "/usr/bin/xcrun", "--find", "git").Output()
+				resolved := strings.TrimSpace(string(out))
+				if err == nil && filepath.IsAbs(resolved) && filepath.Base(resolved) == "git" {
+					path = resolved
+				}
+			})
+			return path
+		}
+	}
+	return runner, nil
 }
 
 func (g gitRunner) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
@@ -399,7 +419,11 @@ func (g gitRunner) command(ctx context.Context, args ...string) (*exec.Cmd, erro
 		cmd.Env = g.ownedEnvironment()
 		return cmd, nil
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	binary := "git"
+	if g.runtimeExecutable != nil {
+		binary = g.runtimeExecutable(ctx)
+	}
+	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.ExtraFiles = []*os.File{g.runtimeRoot}
 	cmd.Env = g.ownedEnvironment()
 	if err := g.refreshRuntimeCommand(cmd); err != nil {
