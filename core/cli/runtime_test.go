@@ -22,6 +22,37 @@ import (
 	"zsh-pro/core/worktree"
 )
 
+func TestRuntimeMutationFrameRejectsMalformedReplayedAndForeignAuthority(t *testing.T) {
+	valid := []runtimeTestRecord{
+		{1, []byte("attach")}, {2, []byte("mutate")}, {3, []byte(strings.Repeat("a", 64))},
+		{4, []byte(strings.Repeat("b", 64))}, {5, []byte("request-1")},
+		{12, []byte("checkout")}, {13, []byte("1")}, {14, []byte("branch-canary")},
+	}
+	for _, mode := range []string{"mutate", "mutation-result"} {
+		valid[1].payload = []byte(mode)
+		canonical := runtimeTestFrame(t, valid...)
+		if _, err := decodeRuntimeWorktreeFrame(canonical, "attach"); err != nil {
+			t.Errorf("canonical %s frame rejected: %v", mode, err)
+		}
+		malformed := [][]byte{
+			canonical[:len(canonical)-1],
+			append(bytes.Clone(canonical), 'x'),
+			runtimeTestFrame(t, valid[:len(valid)-1]...),
+			runtimeTestFrame(t, append(append([]runtimeTestRecord{}, valid...), valid[7])...),
+		}
+		for _, extra := range []runtimeTestRecord{{13, []byte("01")}, {14, bytes.Repeat([]byte("a"), 256)}} {
+			changed := append([]runtimeTestRecord{}, valid...)
+			changed[int(extra.tag)-7] = extra
+			malformed = append(malformed, runtimeTestFrame(t, changed...))
+		}
+		for i, input := range malformed {
+			if _, err := decodeRuntimeWorktreeFrame(input, "attach"); err == nil {
+				t.Errorf("accepted malformed %s frame %d", mode, i)
+			}
+		}
+	}
+}
+
 func TestRuntimeWorktreeContractConstantsAndPrivateSurface(t *testing.T) {
 	source, err := os.ReadFile("runtime.go")
 	if err != nil {

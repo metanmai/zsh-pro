@@ -116,6 +116,13 @@ func runtimeTestCredential(t *testing.T) model.ShellCredential {
 	return model.ShellCredential{ShellID: "shell-08", Capability: capability}
 }
 
+func TestRuntimeMutationFactoryBindsDescriptorRepository(t *testing.T) {
+	constructor := reflect.TypeOf(NewRuntimeWorktreeFactory)
+	if constructor.NumIn() != 4 {
+		t.Fatal("runtime worktree factory lacks a descriptor-bound repository constructor")
+	}
+}
+
 func TestRuntimeWorktreeContractHasExactlyFiveCredentialForwardingOperations(t *testing.T) {
 	typeOfRuntime := reflect.TypeOf((*RuntimeWorktree)(nil)).Elem()
 	want := map[string]bool{"Attach": true, "Publish": true, "Prepare": true, "Acknowledge": true, "Resolve": true}

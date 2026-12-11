@@ -761,6 +761,140 @@ func TestWorktreeAdversarialDriverContract(t *testing.T) {
 
 const firstSyncCanonicalValue = "value-canary"
 
+func TestWorktreeCheckoutLostResponseRecoversExactOutcome(t *testing.T) {
+	testWorktreeMutationLostResponse(t, "checkout feature")
+}
+
+func TestWorktreeCheckoutCreateLostResponseRecoversExactOutcome(t *testing.T) {
+	testWorktreeMutationLostResponse(t, "checkout -b feature")
+}
+
+func TestWorktreeResetHardLostResponseRecoversExactOutcome(t *testing.T) {
+	testWorktreeMutationLostResponse(t, "reset --hard")
+}
+
+func testWorktreeMutationLostResponse(t *testing.T, mutation string) {
+	t.Helper()
+	root, binary := buildFirstSyncBinary(t)
+	fixture := newFirstSyncFixture(t, root, binary, "lost-response")
+	barrier := filepath.Join(fixture.testRoot, "barrier")
+	if err := syscall.Mkfifo(barrier, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(fixture.testRoot, "mutation-calls")
+	marker := filepath.Join(fixture.testRoot, "service-completed")
+	shim := `#!/bin/sh
+set -eu
+printf '%s\n' "${3-}" >> ` + worktreeShellQuote(calls) + `
+if [ "${3-}" != attach ]; then exec "$ZP15_REAL_BINARY" "$@"; fi
+IFS= read -r header
+IFS= read -r operation_tag
+IFS= read -r operation
+IFS= read -r mode_tag
+IFS= read -r mode
+if [ "$mode" != mutate ]; then
+  { printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@"
+  exit
+fi
+printf '%s\n' mutate >> ` + worktreeShellQuote(calls) + `
+reply=$({ printf '%s\n' "$header" "$operation_tag" "$operation" "$mode_tag" "$mode"; cat; } | "$ZP15_REAL_BINARY" "$@")
+printf '%s\n' "$reply" > ` + worktreeShellQuote(marker) + `
+exec 9<>` + worktreeShellQuote(barrier) + `
+IFS= read -r decision <&9
+printf '%s\n' "$reply"
+`
+	if err := os.WriteFile(filepath.Join(fixture.binDir, "zsh-pro"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shell, _ := fixture.shell(t, "lose-mutation-reply")
+	shell.runOK(t, firstSyncCredentialPrelude()+"\nalias zp15_first_sync='print -r -- "+firstSyncCanonicalValue+"'\nsource "+worktreeShellQuote(fixture.loader)+`
+zsh-pro sync || return 10
+`)
+	if mutation != "reset --hard" {
+		if mutation == "checkout feature" {
+			shell.runOK(t, "command zsh-pro branch feature")
+		}
+		shell.runOK(t, "command zsh-pro commit -m fixture")
+	}
+	stateStore, err := worktree.OpenStateStore(fixture.runtimeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stateStore.Close() }()
+	readState := func() worktree.State {
+		state, err := stateStore.Read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	before := readState()
+	pipesBefore := 0
+	if runtime.GOOS == "linux" {
+		pipesBefore = processPipeCount(t, shell.cmd.Process.Pid)
+	}
+	out, rc := shell.runWithin(t, `mutation_started=$EPOCHREALTIME
+zsh-pro `+mutation+`
+mutation_rc=$?
+(( EPOCHREALTIME - mutation_started <= 0.250 )) || return 81
+(( mutation_rc != 0 )) || return 82
+[[ "${parameters[ZP_WORKTREE_MUTATION_OPERATION_ID]-}" != *export* ]] || return 83
+print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
+`, time.Second)
+	fields := strings.Split(strings.TrimSpace(out), "|")
+	if rc != 0 || len(fields) != 2 || fields[0] != "mutation outcome pending; run zsh-pro sync" || fields[1] == "" {
+		t.Fatalf("%s did not preserve pending truth within 250ms: rc=%d output=%q", mutation, rc, out)
+	}
+	if runtime.GOOS == "linux" {
+		if children := processChildren(t, shell.cmd.Process.Pid); len(children) != 0 {
+			t.Fatalf("transport children remain after deadline: %v", children)
+		}
+		if pipes := processPipeCount(t, shell.cmd.Process.Pid); pipes != pipesBefore {
+			t.Fatalf("transport leaked pipes: %d -> %d", pipesBefore, pipes)
+		}
+	}
+	after := readState()
+	wantRevision, wantBranch, wantValue := before.HeadRevision+1, "feature", "initial"
+	switch mutation {
+	case "checkout -b feature":
+		wantRevision, wantValue = before.HeadRevision, firstSyncCanonicalValue
+	case "reset --hard":
+		wantBranch = before.Branch
+	}
+	if after.HeadRevision != wantRevision || after.Branch != wantBranch {
+		t.Fatalf("durable mutation = %s/%d, want %s/%d", after.Branch, after.HeadRevision, wantBranch, wantRevision)
+	}
+	reply, err := os.ReadFile(marker)
+	if err != nil || string(reply) != fmt.Sprintf("ZPWM 1 1 0 %d\n", wantRevision) {
+		t.Fatalf("service did not complete before reply loss: %q, %v", reply, err)
+	}
+	receipts := 0
+	for _, receipt := range after.OperationReceipts {
+		if receipt.Kind == worktree.ReceiptMutation && receipt.OperationID == fields[1] && receipt.Mutation.Revision == wantRevision {
+			receipts++
+		}
+	}
+	if receipts != 1 {
+		t.Fatalf("got %d exact mutation receipts", receipts)
+	}
+	if got := shell.runOK(t, "print -r -- sentinel"); got != "sentinel\n" {
+		t.Fatalf("next command output = %q", got)
+	}
+	got := shell.runOK(t, `zsh-pro sync || return 84
+[[ -z "${ZP_WORKTREE_MUTATION_OPERATION_ID-}" ]] || return 85
+print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
+`)
+	want := fmt.Sprintf("%d|print -r -- %s\n", wantRevision, wantValue)
+	if got != want {
+		t.Fatalf("recovered shell = %q, want %q", got, want)
+	}
+	final := readState()
+	log, err := os.ReadFile(calls)
+	if err != nil || strings.Count(string(log), "mutate\n") != 1 || final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) {
+		t.Fatalf("sync repeated mutation: revision=%d calls=%q error=%v", final.HeadRevision, log, err)
+	}
+}
+
 func firstSyncCredentialPrelude() string {
 	return "typeset -g ZP_WORKTREE_SHELL_ID=" + strings.Repeat("d", 64) +
 		" ZP_WORKTREE_CAPABILITY=" + strings.Repeat("64", model.ShellCapabilityBytes)

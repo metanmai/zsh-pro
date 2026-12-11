@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -19,6 +20,48 @@ type recordingWorktree struct {
 	result model.WorktreeCommitResult
 	err    error
 	calls  []string
+}
+
+func TestWorktreeMutationCLIOutcomeRenderingAndContext(t *testing.T) {
+	workflow := &mutationCLIWorkflow{}
+	program := NewWithWorktree(nil, nil, nil, nil, workflow)
+	runner, ok := any(program).(interface {
+		RunContext(context.Context, []string, io.Writer, io.Writer) int
+	})
+	if !ok {
+		t.Fatal("CLI lacks a context-carrying entry point")
+	}
+	for _, scenario := range []struct {
+		result          worktree.WorkflowMutationResult
+		out, diagnostic string
+	}{
+		{worktree.WorkflowMutationResult{}, "", "mutation not committed\n"},
+		{worktree.WorkflowMutationResult{Committed: true, Revision: 3}, "mutation committed at revision 3\n", ""},
+		{worktree.WorkflowMutationResult{Committed: true, RecoveryRequired: true, Revision: 3}, "", "mutation committed at revision 3; recovery required\n"},
+	} {
+		workflow.mutation = scenario.result
+		var stdout, stderr bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		code := runner.RunContext(ctx, []string{"checkout", "-b", "branch-canary"}, &stdout, &stderr)
+		if workflow.mutationCtx != ctx || workflow.request.Kind != worktree.MutationCheckout || !workflow.request.Create ||
+			workflow.request.Branch != "branch-canary" || stdout.String() != scenario.out || stderr.String() != scenario.diagnostic ||
+			(code == 0) != (scenario.diagnostic == "") {
+			t.Fatalf("mutation route = (%d, %q, %q), context forwarded = %t", code, &stdout, &stderr, workflow.mutationCtx == ctx)
+		}
+	}
+}
+
+type mutationCLIWorkflow struct {
+	recordingWorktree
+	mutationCtx context.Context
+	request     worktree.WorkflowMutationRequest
+	mutation    worktree.WorkflowMutationResult
+}
+
+func (w *mutationCLIWorkflow) ExecuteCommandWorkflowMutation(ctx context.Context, request worktree.WorkflowMutationRequest) (worktree.WorkflowMutationResult, error) {
+	w.mutationCtx, w.request = ctx, request
+	return w.mutation, errors.New("private-canary")
 }
 
 func (service *recordingWorktree) WorkflowStatus(_ context.Context, shellID string) (worktree.WorkflowStatus, error) {

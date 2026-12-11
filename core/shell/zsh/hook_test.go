@@ -13,6 +13,20 @@ import (
 	"time"
 )
 
+func TestWorktreeMutationPendingLifecycle(t *testing.T) {
+	source := (Provider{}).HookScript()
+	for _, token := range []string{
+		"_zp_worktree_mutate() {", "_zp_worktree_recover_mutation() {",
+		"ZP_WORKTREE_MUTATION_OPERATION_ID", "ZP_WORKTREE_MUTATION_REVISION",
+		"mutation outcome pending; run zsh-pro sync",
+		"mutation committed; shell reconciliation pending; run zsh-pro sync",
+	} {
+		if !strings.Contains(source, token) {
+			t.Errorf("loader lacks mutation lifecycle element %q", token)
+		}
+	}
+}
+
 func TestWorktreeLazyAttachPublishResolveAndCapabilityVisibility(t *testing.T) {
 	if _, err := exec.LookPath("zsh"); err != nil {
 		t.Skip("zsh not installed")
