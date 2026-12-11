@@ -978,13 +978,14 @@ _zp_worktree_invoke() {
   local baseline_fields="${11}" baseline_counts="${12}" current_fields="${13}" current_counts="${14}"
 	local deadline="${15}"
 	local termination_deadline=$(( deadline - 0.032 ))
-	local captured='' line='' rc=1 xtrace_was_on=0 history_pushed=0 helper_pid=0 writer_pid=0 closer_pid=0
+	local captured='' chunk='' bytes=0 received=0 read_status=0 rc=1 xtrace_was_on=0 history_pushed=0 helper_pid=0 writer_pid=0 closer_pid=0
 	local helper_job=0 writer_job=0 closer_job=0 helper_state=cleared writer_state=cleared closer_state=cleared
 	local read_fd=-1 write_fd=-1 remaining wait_rc=0 frame_rc=0 coproc_pending=0
 	local ZP_WORKTREE_CALL_CAPABILITY=''
 	: ${(P)result_name::=}
 	{
 		[[ -n "$deadline" ]] || return 1
+		zmodload zsh/system 2>/dev/null || return 1
 		_zp_worktree_budget_check "$termination_deadline" || return 124
 		[[ -o xtrace ]] && xtrace_was_on=1
 		setopt NOXTRACE 2>/dev/null || return 1
@@ -1030,16 +1031,17 @@ _zp_worktree_invoke() {
 		while true; do
 			remaining=$(( termination_deadline - EPOCHREALTIME ))
 			if (( remaining <= 0 )); then rc=124; break; fi
-			if IFS= read -r -t "$remaining" line <&$read_fd; then
-				captured+="$line"$'\n'
-				(( ${#captured} <= 2101248 )) || { rc=1; break; }
-				continue
-			fi
-			if ! _zp_worktree_budget_check "$termination_deadline"; then rc=124
-			elif [[ -n "$line" ]]; then rc=1
-			else rc=0
-			fi
-			break
+			# A line read can block indefinitely after its first byte. Read
+			# available bytes and recheck the absolute budget after each slice.
+			(( remaining > 0.010 )) && remaining=0.010
+			read_status=0
+			sysread -i "$read_fd" -s 8192 -c bytes -t "$remaining" chunk || read_status=$?
+			case "$read_status" in
+				0) (( received += bytes, received <= 2101248 )) || { rc=1; break; }; captured+="$chunk" ;;
+				4) continue ;;
+				5) if [[ -z "$captured" || "$captured" == *$'\n' ]]; then rc=0; else rc=1; fi; break ;;
+				*) rc=1; break ;;
+			esac
 		done
 		_zp_worktree_close_transport_fd read_fd
 		if (( rc != 0 )); then
@@ -1062,7 +1064,7 @@ _zp_worktree_invoke() {
 		if (( coproc_pending || write_fd >= 0 || read_fd >= 0 || helper_pid > 0 || writer_pid > 0 || closer_pid > 0 )); then
 			_zp_worktree_abort_transport "$deadline" "$termination_deadline" || :
 		fi
-		captured='' line='' ZP_WORKTREE_CALL_CAPABILITY='' operation_id='' token='' deadline='' termination_deadline='' remaining=''
+		captured='' chunk='' ZP_WORKTREE_CALL_CAPABILITY='' operation_id='' token='' deadline='' termination_deadline='' remaining=''
 		if (( monitor_was_on )); then setopt MONITOR; fi
 		if (( notify_was_on )); then setopt NOTIFY; fi
 		helper_pid=0 writer_pid=0 closer_pid=0 helper_job=0 writer_job=0 closer_job=0

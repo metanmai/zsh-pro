@@ -218,16 +218,12 @@ func (s *Store) ResolveWorktreeRevision(ctx context.Context, branch string) (str
 	if err != nil {
 		return "", err
 	}
-	revision, present, err := s.git.observeDirectRef(ctx, ref)
+	revision, present, err := s.git.readDirectRef(ctx, ref, true)
 	if err != nil {
 		return "", err
 	}
 	if !present {
 		return "", ErrProfileNotFound
-	}
-	typeName, err := s.git.objectType(ctx, revision)
-	if err != nil || typeName != "commit" {
-		return "", ErrGitCommand
 	}
 	return revision, nil
 }

@@ -812,10 +812,18 @@ func validatePackedRefsEntry(root *os.Root) error {
 }
 
 func (g gitRunner) observeDirectRef(ctx context.Context, ref validatedHeadRef) (string, bool, error) {
+	return g.readDirectRef(ctx, ref, false)
+}
+
+func (g gitRunner) readDirectRef(ctx context.Context, ref validatedHeadRef, requireCommit bool) (string, bool, error) {
 	if err := g.validateDirectRef(ref); err != nil {
 		return "", false, err
 	}
-	out, err := g.run(ctx, "for-each-ref", "--format=%(refname)%00%(objectname)", ref.name)
+	format := "--format=%(refname)%00%(objectname)"
+	if requireCommit {
+		format += "%00%(objecttype)"
+	}
+	out, err := g.run(ctx, "for-each-ref", format, ref.name)
 	if err != nil {
 		return "", false, err
 	}
@@ -823,6 +831,13 @@ func (g gitRunner) observeDirectRef(ctx context.Context, ref validatedHeadRef) (
 		name, value, ok := bytes.Cut(line, []byte{0})
 		if !ok || string(name) != ref.name {
 			continue
+		}
+		if requireCommit {
+			var kind []byte
+			value, kind, ok = bytes.Cut(value, []byte{0})
+			if !ok || string(kind) != "commit" {
+				return "", false, ErrGitCommand
+			}
 		}
 		objectID := string(bytes.TrimSpace(value))
 		if !validGitObjectID(objectID) {

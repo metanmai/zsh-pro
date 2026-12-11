@@ -323,6 +323,7 @@ case "$ZP_WORKTREE_ADVERSARY" in
   term-ignoring-helper)
     cat >/dev/null
     trap '' TERM
+    printf 'incomplete reply'
     while :; do :; done
     ;;
   *) exit 98 ;;

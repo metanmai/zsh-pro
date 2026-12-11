@@ -312,9 +312,15 @@ func (s *Service) workflowMutation(ctx context.Context, request WorkflowMutation
 				}
 				return err
 			}
-			target, err := s.readMutationTarget(ctx, targetOID)
-			if err != nil {
-				return err
+			// A new branch forks the exact base already materialized under this
+			// lock. prepareMutation just verified its Git revision and repaired
+			// the committed projection if the branch tip changed.
+			target := state.Committed
+			if !request.Create {
+				target, err = s.readMutationTarget(ctx, targetOID)
+				if err != nil {
+					return err
+				}
 			}
 			if command {
 				request.OperationID, err = randomStateTemporaryName()
