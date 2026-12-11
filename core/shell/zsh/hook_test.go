@@ -647,7 +647,7 @@ zsh-pro config set auto-apply true >/dev/null || exit 21
 	}
 }
 
-func TestWorktreeMutationDispatcherPreservesValidationAndDelegatedFailure(t *testing.T) {
+func TestWorktreeMutationDispatcherPreservesValidationAndMutationOutcome(t *testing.T) {
 	if _, err := exec.LookPath("zsh"); err != nil {
 		t.Skip("zsh not installed")
 	}
@@ -659,11 +659,7 @@ func TestWorktreeMutationDispatcherPreservesValidationAndDelegatedFailure(t *tes
 	shim := filepath.Join(dir, "zsh-pro")
 	shimSource := `#!/bin/sh
 printf 'command:%s\n' "$*" >> "$ZP_MUTATION_CALLS"
-case "$*" in
-  'checkout dirty') exit 7 ;;
-  'reset --hard') exit 8 ;;
-esac
-exit 0
+exit 99
 `
 	if err := os.WriteFile(shim, []byte(shimSource), 0o700); err != nil {
 		t.Fatal(err)
@@ -676,13 +672,20 @@ typeset -g ZP_WORKTREE_ATTACHED=1 ZP_WORKTREE_ATTACHED_NOW=0 ZP_WORKTREE_CONFLIC
 typeset -g ZP_WORKTREE_SHELL_ID=${(l:64::a:)}
 typeset -g ZP_WORKTREE_CAPABILITY=${(l:64::b:)}
 _zp_worktree_publish() { print -r -- publish >> "$ZP_MUTATION_CALLS"; return ${ZP_PUBLISH_RC:-0} }
-_zp_worktree_pull() { print -r -- pull >> "$ZP_MUTATION_CALLS"; return 0 }
+_zp_worktree_invoke() {
+  local destination="$2" reply="ZPWM 1 0 0 0"
+  [[ "$1:$3" == attach:mutate && -n "$4" ]] || return 99
+  print -r -- "$3:$ZP_WORKTREE_MUTATION_VERB:$ZP_WORKTREE_MUTATION_BRANCH" >> "$ZP_MUTATION_CALLS"
+  [[ "$ZP_WORKTREE_MUTATION_BRANCH" == main ]] && reply="ZPWM 1 1 0 2"
+  : ${(P)destination::=$reply}
+}
+_zp_worktree_pull_impl() { print -r -- pull >> "$ZP_MUTATION_CALLS"; typeset -g ZP_WORKTREE_APPLIED_REVISION=2 }
 zsh-pro checkout -b >/dev/null 2>&1; [[ $? == 2 ]] || exit 11
 zsh-pro checkout main extra >/dev/null 2>&1; [[ $? == 2 ]] || exit 12
 zsh-pro reset --soft >/dev/null 2>&1; [[ $? == 2 ]] || exit 13
 [[ ! -e $ZP_MUTATION_CALLS ]] || exit 14
-zsh-pro checkout dirty >/dev/null 2>&1; [[ $? == 7 ]] || exit 15
-zsh-pro reset --hard >/dev/null 2>&1; [[ $? == 8 ]] || exit 16
+zsh-pro checkout dirty >/dev/null 2>&1; [[ $? == 1 && $ZP_WORKTREE_LAST_ERROR == 'mutation not committed' ]] || exit 15
+zsh-pro reset --hard >/dev/null 2>&1; [[ $? == 1 && $ZP_WORKTREE_LAST_ERROR == 'mutation not committed' ]] || exit 16
 ZP_WORKTREE_CONFLICT_COUNT=1
 zsh-pro checkout conflict >/dev/null 2>&1; [[ $? == 1 ]] || exit 17
 ZP_WORKTREE_CONFLICT_COUNT=0
@@ -698,7 +701,7 @@ zsh-pro checkout main >/dev/null 2>&1 || exit 19
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "publish\ncommand:checkout dirty\npublish\ncommand:reset --hard\npublish\npublish\npublish\ncommand:checkout main\npull\n"
+	want := "publish\nmutate:checkout:dirty\npublish\nmutate:reset-hard:\npublish\npublish\npublish\nmutate:checkout:main\npull\n"
 	if string(payload) != want {
 		t.Fatalf("mutation dispatcher calls = %q, want %q", payload, want)
 	}
