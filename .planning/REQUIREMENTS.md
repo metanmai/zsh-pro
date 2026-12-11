@@ -36,11 +36,11 @@ Requirements for this milestone. Each maps to a roadmap phase.
 
 ### Git-Like Working Environment
 
-- [ ] **WORK-01**: `zsh-pro ingest` is a bootstrap operation that seeds one shared, materialized working profile and its baseline commit. After bootstrap, normal profile editing happens through live shell changes; the user does not re-ingest to update the current environment.
-- [ ] **WORK-02**: After each command, zsh-pro detects changes to supported user-controlled declarative state (environment variables, aliases, functions, PATH/FPATH, and options), categorizes the resulting state delta rather than guessing from command text, filters volatile shell noise, preserves the existing secret boundary, and updates the shared working profile without an `add` or staging step.
-- [ ] **WORK-03**: The shared working profile supports the basic Git-shaped workflow: `status`, categorized `diff`, `commit`, branch list/create, `checkout`, and an explicit destructive reset. New branches fork the current profile, the last checked-out branch remains current, and checkout is blocked while the worktree is dirty unless the user explicitly discards those changes.
-- [ ] **SYNC-01**: Independent zsh processes observe the same branch and worktree. Changes captured in one terminal become visible to every terminal's `status`/`diff`; other terminals automatically apply newer supported state at safe between-command boundaries by default. Auto-apply is configurable, and `zsh-pro sync` performs the same convergence explicitly when it is disabled.
-- [ ] **SYNC-02**: Shared-worktree writes are atomic and revision-aware. Concurrent terminals cannot silently replace unrelated changes or corrupt the profile; same-identity races produce deterministic, visible behavior established by the Phase 7 spike. Synchronization never interrupts a foreground command and remains fail-open.
+- [x] **WORK-01**: `zsh-pro ingest` is a bootstrap operation that seeds one shared, materialized working profile and its baseline commit. After bootstrap, normal profile editing happens through live shell changes; the user does not re-ingest to update the current environment.
+- [x] **WORK-02**: After each command, zsh-pro detects changes to supported user-controlled declarative state (environment variables, aliases, functions, PATH/FPATH, and options), categorizes the resulting state delta rather than guessing from command text, filters volatile shell noise, preserves the existing secret boundary, and updates the shared working profile without an `add` or staging step.
+- [x] **WORK-03**: The shared working profile supports the basic Git-shaped workflow: `status`, categorized `diff`, `commit`, branch list/create, `checkout`, and an explicit destructive reset. New branches fork the current profile, the last checked-out branch remains current, and checkout is blocked while the worktree is dirty unless the user explicitly discards those changes.
+- [x] **SYNC-01**: Independent zsh processes observe the same branch and worktree. Changes captured in one terminal become visible to every terminal's `status`/`diff`; other terminals automatically apply newer supported state at safe between-command boundaries by default. Auto-apply is configurable, and `zsh-pro sync` performs the same convergence explicitly when it is disabled.
+- [x] **SYNC-02**: Shared-worktree writes are atomic and revision-aware. Concurrent terminals cannot silently replace unrelated changes or corrupt the profile; same-identity races produce deterministic, visible behavior established by the Phase 7 spike. Synchronization never interrupts a foreground command and remains fail-open.
 
 ## Future Requirements
 
@@ -95,11 +95,11 @@ Which phases cover which requirements. Populated during roadmap creation.
 | BOOT-01 | Phase 5 — Runtime Loader + CLI + Bootstrap | Complete |
 | BOOT-02 | Phase 5 — Runtime Loader + CLI + Bootstrap | Complete |
 | PROF-03 | Phase 3 (store-side exclusion + reference) → Phase 4/5 (runtime deref) → Phase 6 (end-to-end ingest) | Complete |
-| WORK-01 | Phase 7 — Git-Like Shared Working Environment | Pending |
-| WORK-02 | Phase 7 — Git-Like Shared Working Environment | Pending |
-| WORK-03 | Phase 7 — Git-Like Shared Working Environment | Pending |
-| SYNC-01 | Phase 7 — Git-Like Shared Working Environment | Pending |
-| SYNC-02 | Phase 7 — Git-Like Shared Working Environment | Pending |
+| WORK-01 | Phase 7 — Git-Like Shared Working Environment | Complete |
+| WORK-02 | Phase 7 — Git-Like Shared Working Environment | Complete |
+| WORK-03 | Phase 7 — Git-Like Shared Working Environment | Complete |
+| SYNC-01 | Phase 7 — Git-Like Shared Working Environment | Complete |
+| SYNC-02 | Phase 7 — Git-Like Shared Working Environment | Complete |
 
 **Coverage:**
 

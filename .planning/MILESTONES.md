@@ -1,5 +1,9 @@
 # Milestones
 
+## v2.0 Branchable Shell Environments
+
+Released 2026-12-11 from `a9607e084d65`. Ingest creates a local Git-backed profile. Independent zsh terminals can observe the same diff, commit live changes, switch branches and recover interrupted checkout or reset operations. [Release and downloads](https://github.com/metanmai/zsh-pro/releases/tag/v2.0.0) · [Linux and macOS verification](https://github.com/metanmai/zsh-pro/actions/runs/48739824138)
+
 ## v1.0 Trustworthy Line Numbers (Shipped: 2026-06-24)
 
 **Phases completed:** 1 phases, 3 plans, 7 tasks

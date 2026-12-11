@@ -1,5 +1,21 @@
 ---
 phase: 07-git-like-shared-working-environment
+verified: 2026-12-11
+status: passed
+release: v2.0.0
+commit: a9607e084d6521f88a8a4f2b6279918714e638ed
+---
+
+# Phase 7 release verification
+
+All five requirements (WORK-01 through WORK-03 and SYNC-01 through SYNC-02) passed the release checks. Native Ubuntu and macOS exercised independent zsh terminals and the portable helper transport. A Windows WSL2 run also exercised ingest, branch creation, live diff, commit and checkout through two interactive terminals. [CI run](https://github.com/metanmai/zsh-pro/actions/runs/48739824138)
+
+Plans [07-16](07-16-SUMMARY.md), [07-17](07-17-SUMMARY.md), [07-18](07-18-SUMMARY.md) and [07-19](07-19-SUMMARY.md) closed the five gaps recorded below.
+
+## Historical verification from August 18, 2026
+
+```yaml
+phase: 07-git-like-shared-working-environment
 verified: 2026-08-18T04:10:21Z
 status: gaps_found
 score: 10/15 must-haves verified
@@ -125,7 +141,7 @@ unverified_prohibitions:
     disposition: "unverified-prohibition — strict parser guards exist; human review recommended"
   - statement: "MUST NOT synchronize foreground commands, PWD, jobs, buffers, history, process trees, or terminal UI between independent shells."
     disposition: "unverified-prohibition — production hook exclusions support the ordinary path; exported capture mismatch is noted as a warning; human review recommended"
----
+```
 
 # Phase 07: Git-Like Shared Working Environment Verification Report
 

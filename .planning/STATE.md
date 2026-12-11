@@ -4,42 +4,37 @@ milestone: v2.0
 milestone_name: Branchable Shell Environments
 current_phase: 07
 current_phase_name: Git-Like Shared Working Environment
-status: verifying
-stopped_at: Phase 07 re-verification found 5 gaps after 07-15
-last_updated: "2026-08-18T04:10:21Z"
-last_activity: 2026-08-18
-last_activity_desc: Phase 07 gap execution completed; re-verification found gaps
+status: complete
+stopped_at: Published v2.0.0
+last_updated: "2026-12-11"
+last_activity: 2026-12-11
+last_activity_desc: Published v2.0.0 after Linux and macOS verification
 progress:
   total_phases: 7
-  completed_phases: 6
-  total_plans: 55
-  completed_plans: 50
-  percent: 91
+  completed_phases: 7
+  total_plans: 59
+  completed_plans: 59
+  percent: 100
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-06-25)
+See [the project overview](PROJECT.md).
 
 **Core value:** `checkout <branch>` gives you a different, trustworthy shell environment — declarative state (aliases/env/PATH/functions/options) applies and reverses cleanly with zero residue, while portability is preserved (dynamic values like `$HOME`/`$(...)` stay late-bound, never frozen to one machine).
-**Current focus:** Phase 07 — Git-Like Shared Working Environment
+**Released milestone** · [v2.0.0](https://github.com/metanmai/zsh-pro/releases/tag/v2.0.0)
 
 ## Current Position
 
-Phase: 07 (Git-Like Shared Working Environment) — EXECUTING
-Plan: 15 of 15
-Status: Re-verification found 5 gaps — ready to plan closure
-Last activity: 2026-08-18 — Phase 07 gap execution completed; re-verification found gaps
-
-Progress: [█████████░] 91%
+All seven phases and 59 plans are complete. Linux and macOS passed the release workflow on `a9607e084d65`. [Release verification](https://github.com/metanmai/zsh-pro/actions/runs/48739824138)
 
 ## Performance Metrics
 
 **Velocity:**
 
-- Total plans completed: 50
+- Total plans completed: 59
 - Average duration: — min
 - Total execution time: 0 hours
 
@@ -47,11 +42,13 @@ Progress: [█████████░] 91%
 
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
+| 01 | 2 | - | - |
 | 02 | 3 | - | - |
 | 03 | 3 | - | - |
 | 04 | 19 | - | - |
 | 5 | 8 | - | - |
 | 6 | 5 | - | - |
+| 7 | 19 | - | - |
 
 **Recent Trend:**
 
@@ -271,6 +268,4 @@ Items acknowledged and carried forward from previous milestone close:
 
 ## Session Continuity
 
-Last session: 2026-08-18T03:41:26.601Z
-Stopped at: Completed 07-15-PLAN.md
-Resume file: None
+Published [v2.0.0](https://github.com/metanmai/zsh-pro/releases/tag/v2.0.0) on 2026-12-11. Future features are listed under Deferred Items.

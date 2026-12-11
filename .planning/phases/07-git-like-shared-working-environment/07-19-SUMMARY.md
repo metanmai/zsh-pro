@@ -51,6 +51,12 @@ The first three-operation diagnostic stress rerun passed 20 repetitions. A later
 
 On `bad84fa`, a WSL-native stress run passed 97 of 100 cases with bounded Go build parallelism. One checkout with branch creation and one reset reached the transport cutoff at about 220 ms before the real service reported completion, and one lost-acknowledgement case reached the cutoff before its acknowledgement barrier. These three runs met the parent deadline but could not verify post-completion reply loss.
 
+## Released build
+
+Commit `a9607e0` bounds reads of partial replies and avoids redundant Git work while creating a branch. On that commit, each of the five retained-shell tests ran 20 times in WSL2. All 100 cases passed, including loss of the acknowledgement after a completed reset. The full WSL race suite and golangci-lint passed. The native Ubuntu and macOS jobs passed the full suite, vet, build and the separate two-shell checks. [Release verification](https://github.com/metanmai/zsh-pro/actions/runs/48739824138)
+
+In a 50-cycle WSL2 benchmark, prompt work took 14.7 ms at the median and 15.9 ms at the 95th percentile, with zero Git or child-zsh calls. The startup benchmark measured 3.9 ms of added mean time with a Linux-native PATH.
+
 ## Consolidated closure evidence
 
 | Review blocker | Evidence |

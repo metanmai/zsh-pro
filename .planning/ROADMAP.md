@@ -4,7 +4,7 @@
 
 - ✅ **v1.0 Trustworthy Line Numbers** — Phase 1 (shipped 2026-06-24) — detail: [milestones/v1.0-ROADMAP.md](milestones/v1.0-ROADMAP.md)
 - ⏸️ **v1.1 Trustworthy PATH Analysis** — parked 2026-06-25 (Phase 2 shipped; 3-4 re-scoped into v2.0 ingest) — detail: [milestones/v1.1-ROADMAP.md](milestones/v1.1-ROADMAP.md)
-- 🚧 **v2.0 Branchable Shell Environments** — Phases 1-7 (in progress)
+- ✅ **v2.0 Branchable Shell Environments** — [Released 2026-12-11](https://github.com/metanmai/zsh-pro/releases/tag/v2.0.0)
 
 ## Overview
 
@@ -30,7 +30,7 @@ Previous-milestone phases are archived. Full detail in [milestones/](milestones/
 
 </details>
 
-### 🚧 v2.0 Branchable Shell Environments (In Progress)
+### ✅ v2.0 Branchable Shell Environments (Released)
 
 **Milestone Goal:** Represent `~/.zshrc` as a categorized, regenerable, git-backed store where each branch is an environment profile, and let `checkout <branch>` live-reload an already-open terminal into that profile with zero residue.
 
@@ -39,7 +39,8 @@ Previous-milestone phases are archived. Full detail in [milestones/](milestones/
 - [x] **Phase 3: Git-Backed Store** - Store the IR as a git repo (via the `git` binary) where each branch is a profile; create/list/switch profiles tracked per-terminal, with detected secrets excluded by default (completed 2026-06-27)
 - [x] **Phase 4: Manifest Builder + Emit** - Turn a profile into a reversible `Manifest` (record-and-reverse with a drift guard; PATH as a delta vs captured base) and emit the apply/deactivate zsh code from the one place zsh syntax lives (completed 2026-07-27)
 - [x] **Phase 5: Runtime Loader + CLI + Bootstrap** - Wire the live terminal via a sourced emit-and-source loader and the `checkout`/`activate`/`deactivate`/`list`/`status` verbs, bootstrapped by an idempotent `.zshrc` block that is fail-open and fast (completed 2026-07-30)
-- [ ] **Phase 6: Ingest End-to-End** - Implementation is complete; final verification is pending CodeRabbit convergence. The on-ramp parses a real `~/.zshrc` → classify → partial-eval → regenerate → commit to the baseline branch against the final IR shape.
+- [x] **Phase 6: Ingest End-to-End** — Verified 2026-08-08. Ingest reads a real `~/.zshrc`, classifies and regenerates its entries, and commits the baseline profile.
+- [x] **Phase 7: Git-Like Shared Working Environment** — Verified the shared diff, branching and recovery across independent shells. [Release checks](https://github.com/metanmai/zsh-pro/actions/runs/48739824138)
 
 ## Phase Details
 
@@ -293,8 +294,8 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7
 | 3. Git-Backed Store | 3/3 | Complete   | 2026-06-27 |
 | 4. Manifest Builder + Emit | 19/19 | Complete    | 2026-07-27 |
 | 5. Runtime Loader + CLI + Bootstrap | 8/8 | Complete    | 2026-07-30 |
-| 6. Ingest End-to-End | 5/5 | Verification pending | — |
-| 7. Git-Like Shared Working Environment | 0/10 | Planned | — |
+| 6. Ingest End-to-End | 5/5 | Complete | 2026-08-08 |
+| 7. Git-Like Shared Working Environment | 19/19 | Complete | 2026-12-11 |
 
 ## Requirement Coverage
 
@@ -334,54 +335,61 @@ Phases with standard patterns (skip research-phase): **Phase 2** (reuses the shi
   4. With auto-apply enabled by default, a second independent terminal applies a newer shared profile only at a safe between-command boundary before its next command observes managed state. Disabling auto-apply leaves that shell unchanged and visibly behind until `zsh-pro sync` is run; neither mode touches `PWD`, jobs, command buffers, history, or other process-local state.
   5. Shared updates are atomic, revision-aware, fail-open, and covered by real two-shell tests. Concurrent unrelated deltas compose without whole-profile clobbering; same-identity races have deterministic visible handling; hooks never interrupt a foreground command or introduce an unbounded prompt-path subprocess cost.
 
-**Plans:** 15 plans
+**Plans:** 19 plans
 
 Plans:
 
 **Wave 1**
 
-- [ ] 07-01-PLAN.md — Define the lossless shell-neutral worktree contract and deterministic semantic diff
+- [x] 07-01-PLAN.md — Define the lossless shell-neutral worktree contract and deterministic semantic diff
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
-- [ ] 07-02-PLAN.md — Establish the production admission and live-secret boundary before persistence
+- [x] 07-02-PLAN.md — Establish the production admission and live-secret boundary before persistence
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 07-03-PLAN.md — Persist the shared worktree and complete per-shell causal lifecycle under one authenticated transaction boundary
-- [ ] 07-04-PLAN.md — Make live effective state faithfully reversible and commit-ready
+- [x] 07-03-PLAN.md — Persist the shared worktree and complete per-shell causal lifecycle under one authenticated transaction boundary
+- [x] 07-04-PLAN.md — Make live effective state faithfully reversible and commit-ready
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
-- [ ] 07-05-PLAN.md — Persist and publish exact committed worktree projections through the hardened Git Store
-- [ ] 07-08-PLAN.md — Capture exact current-shell state and emit exact reversible live patches through the existing concrete zsh boundaries
+- [x] 07-05-PLAN.md — Persist and publish exact committed worktree projections through the hardened Git Store
+- [x] 07-08-PLAN.md — Capture exact current-shell state and emit exact reversible live patches through the existing concrete zsh boundaries
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
-- [ ] 07-06-PLAN.md — Expose the shared materialized worktree as a truthful basic local Git workflow
+- [x] 07-06-PLAN.md — Expose the shared materialized worktree as a truthful basic local Git workflow
 
 **Wave 6** *(blocked on Wave 5 completion)*
 
-- [ ] 07-07-PLAN.md — Turn ingest into exact one-time bootstrap and wire the real production durable authority contract
+- [x] 07-07-PLAN.md — Turn ingest into exact one-time bootstrap and wire the real production durable authority contract
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
-- [ ] 07-09-PLAN.md — Install bounded lazy attachment, exact sourced routing, publication, convergence, and conflict resolution
+- [x] 07-09-PLAN.md — Install bounded lazy attachment, exact sourced routing, publication, convergence, and conflict resolution
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
-- [ ] 07-10-PLAN.md — Prove the shared-worktree contract through exact installed syntax, independent shells, and adversarial failures
+- [x] 07-10-PLAN.md — Prove the shared-worktree contract through exact installed syntax, independent shells, and adversarial failures
 
 **Wave 9** *(gap closure; blocked on Wave 8 completion)*
 
-- [ ] 07-11-PLAN.md — Persist canonical value-free admitted-identity ownership across fresh services
-- [ ] 07-12-PLAN.md — Preserve recovered-persistence evidence across operation-scoped store reopen
-- [ ] 07-13-PLAN.md — Bound capture, frame delivery, termination, and reap under one absolute deadline
+- [x] 07-11-PLAN.md — Persist canonical value-free admitted-identity ownership across fresh services
+- [x] 07-12-PLAN.md — Preserve recovered-persistence evidence across operation-scoped store reopen
+- [x] 07-13-PLAN.md — Bound capture, frame delivery, termination, and reap under one absolute deadline
 
 **Wave 10** *(gap closure; blocked on Wave 9 completion)*
 
-- [ ] 07-14-PLAN.md — Make partial live-patch failure fail-fast and publicly recoverable
+- [x] 07-14-PLAN.md — Make partial live-patch failure fail-fast and publicly recoverable
 
 **Wave 11** *(gap closure; blocked on Wave 10 completion)*
 
-- [ ] 07-15-PLAN.md — Make the first explicit sync reconcile fully or fail truthfully
+- [x] 07-15-PLAN.md — Make the first explicit sync reconcile fully or fail truthfully
+
+**Waves 12–15**
+
+- [x] 07-16-PLAN.md — Support native macOS transport, compare shell states by identity, and validate transition footers structurally.
+- [x] 07-17-PLAN.md — Retire settled sessions and reclaim their slots after authenticated release.
+- [x] 07-18-PLAN.md — Journal checkout and reset across Git and worktree updates and recover their recorded outcomes.
+- [x] 07-19-PLAN.md — Reconcile committed changes after a lost helper response within the shell's deadline.

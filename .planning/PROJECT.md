@@ -10,7 +10,7 @@ The parse → classify → introspect engine (shipped across v1.0–v1.1 as a re
 
 `checkout <branch>` gives you a different, trustworthy shell environment — declarative state (aliases, env, PATH, functions, options) applies and reverses cleanly with **zero residue**, while portability is preserved (dynamic values like `$HOME`/`$(...)` stay late-bound, never frozen to one machine).
 
-## Current Milestone: v2.0 Branchable Shell Environments
+## Released milestone · v2.0 Branchable Shell Environments
 
 **Goal:** Turn the ingest engine into a manager — represent `~/.zshrc` as a categorized, regenerable store, make each git branch an environment profile, and let `checkout <branch>` live-reload the terminal into that profile with zero residue.
 
@@ -49,12 +49,12 @@ The parse → classify → introspect engine (shipped across v1.0–v1.1 as a re
 - ✓ **Regenerable IR + partial evaluation** — `model.Profile`/`Entry` built from `[]model.Block` (source-ordered, verbatim-anchored); declarative/imperative switchability gate (`core/ir.routeManaged`) manages only faithfully byte-reversible shapes and routes everything else imperative-verbatim; static/dynamic tagging keeps `$HOME`/`$(...)` late-bound (no execution, no `util.ExpandHome` in the IR). Regeneration proven behavior-equivalent by a byte-identical `model.IdentitySet` round-trip oracle under sandboxed `zsh -f` across all 5 declarative classes. Durable outputs: `core/ir`, `core/shell/zsh/regen.go`, `02-VERIFICATION.md` — v2.0 Phase 2 (ING-01, ING-02, EVAL-01)
 - ✓ **Git-backed, branchable profile store** — `core/store` initializes a bare git repo via the `git` binary (no new dependency; absent-`git` degrades with `ErrGitAbsent`, never panics), branch = profile; `New`/`Init`/`Branches`/`Current`/`Create`/`Checkout`/`Read`/`Commit` typed on `model.Profile` — `Commit` writes plumbing-only (no checkout / working-tree mutation), `Read` via `git show`; active profile tracked **per-terminal** via `ZSHPRO_PROFILE` (never a shared global file). `Read(Commit(p))` round-trip pinned and composed with the Phase 2 byte-identical oracle. Detected **literal** secrets are excluded from the committed tree and captured into an OS keychain / 0600 file vault (`SecretRef{kind:key}` + withheld report), **failing closed** (`ErrUnsafeSecretShape`) on unsafe multi-name/array shapes so no literal can leak (T-03-03); already-dynamic secrets commit verbatim. Durable outputs: `core/store`, `03-VERIFICATION.md` — v2.0 Phase 3 (PROF-01, PROF-02; PROF-03 started)
 
-### Active
+### Delivered in v2.0
 
 <!-- Milestone v2.0 (Branchable Shell Environments). REQ-IDs defined in REQUIREMENTS.md; mapped to phases by the roadmap. -->
 
-- [ ] Sourced activate/deactivate manifest that switches a live terminal with zero residue (declarative state only)
-- [ ] Thin bootstrapping `.zshrc` (master block + loader); imperative run-once code stays unmanaged
+- [x] Sourced activate/deactivate manifest that switches a live terminal with zero residue (declarative state only)
+- [x] Thin bootstrapping `.zshrc` (master block + loader); imperative run-once code stays unmanaged
 
 <!-- Parked from v1.1 (see milestones/v1.1-ROADMAP.md): trustworthy PATH extraction + notation dedup is re-scoped into the ingest layer above; analyzer-reporting/oracle work (duplicate_path/shadowed fixtures) is deferred. -->
 
