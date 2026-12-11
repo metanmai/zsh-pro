@@ -90,7 +90,7 @@ type runtimeWorktreeAdapter struct {
 }
 
 type runtimeResolutionTokenSource interface {
-	resolveRuntimeToken(context.Context, string, uint64, uint64) (model.ResolutionToken, error)
+	resolveRuntimeToken(context.Context, string, string, uint64, uint64) (model.ResolutionToken, error)
 }
 
 type runtimeStateResolutionTokenSource struct {
@@ -282,7 +282,7 @@ func (runtime *runtimeWorktreeAdapter) Acknowledge(ctx context.Context, credenti
 	if err != nil {
 		return model.AcknowledgeResult{}, err
 	}
-	serviceToken, err := runtime.tokenSource.resolveRuntimeToken(ctx, credential.ShellID, revision, transportToken)
+	serviceToken, err := runtime.tokenSource.resolveRuntimeToken(ctx, credential.ShellID, operationID, revision, transportToken)
 	if err != nil {
 		return model.AcknowledgeResult{}, err
 	}
@@ -387,23 +387,54 @@ func runtimeTransitionToken(token model.ResolutionToken) uint64 {
 	return binary.BigEndian.Uint64(digest[:8])
 }
 
-// resolveRuntimeToken reverses the fixed-size parent-shell handle through the
-// descriptor-bound durable pending transition. It does not inspect a receipt,
-// compare a capability, or authorize the shell; Service.Acknowledge still
-// performs credential and opaque-token verification under its transaction.
-func (source runtimeStateResolutionTokenSource) resolveRuntimeToken(ctx context.Context, shellID string, revision, transportToken uint64) (model.ResolutionToken, error) {
-	if source.state == nil || shellID == "" || revision == 0 || transportToken == 0 {
-		return "", errors.New("runtime acknowledgement token is invalid")
+// resolveRuntimeToken reads a pending transition or the original token for
+// an exact acknowledgement replay. Service.Acknowledge authenticates the
+// credential and verifies the full request fingerprint in its transaction.
+func (source runtimeStateResolutionTokenSource) resolveRuntimeToken(ctx context.Context, shellID, operationID string, revision, transportToken uint64) (model.ResolutionToken, error) {
+	invalid := errors.New("runtime acknowledgement token is invalid")
+	if source.state == nil || shellID == "" || operationID == "" || revision == 0 || transportToken == 0 {
+		return "", invalid
 	}
 	state, err := source.state.Read(ctx)
 	if err != nil {
 		return "", errors.New("runtime acknowledgement token is unavailable")
 	}
 	shellState, ok := state.Shells[shellID]
-	if !ok || shellState.Pending.Kind == worktree.PendingNone || shellState.Pending.Revision != revision || shellState.Pending.Token.Validate() != nil || runtimeTransitionToken(shellState.Pending.Token) != transportToken {
-		return "", errors.New("runtime acknowledgement token is invalid")
+	if !ok {
+		return "", invalid
 	}
-	return shellState.Pending.Token, nil
+	matches := func(candidateRevision uint64, token model.ResolutionToken) bool {
+		return candidateRevision == revision && token.Validate() == nil && runtimeTransitionToken(token) == transportToken
+	}
+	if shellState.Pending.Kind != worktree.PendingNone && matches(shellState.Pending.Revision, shellState.Pending.Token) {
+		return shellState.Pending.Token, nil
+	}
+	var acknowledged bool
+	var replayToken model.ResolutionToken
+	for _, receipt := range state.OperationReceipts {
+		if receipt.ShellID != shellID {
+			continue
+		}
+		switch receipt.Kind {
+		case worktree.ReceiptAcknowledge:
+			if result := receipt.Acknowledge; receipt.OperationID == operationID && result != nil &&
+				result.Acknowledged && result.AppliedRevision == revision {
+				acknowledged = true
+			}
+		case worktree.ReceiptPreparePull:
+			if result := receipt.PreparePull; result != nil && matches(result.PendingRevision, result.Token) {
+				replayToken = result.Token
+			}
+		case worktree.ReceiptResolve:
+			if result := receipt.Resolve; result != nil && matches(result.PendingRevision, result.Token) {
+				replayToken = result.Token
+			}
+		}
+	}
+	if acknowledged && replayToken != "" {
+		return replayToken, nil
+	}
+	return "", invalid
 }
 
 // Emitter is the CLI-to-runtime-code seam. It returns a single emitted shell

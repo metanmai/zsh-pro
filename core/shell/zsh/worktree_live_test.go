@@ -762,22 +762,26 @@ func TestWorktreeAdversarialDriverContract(t *testing.T) {
 const firstSyncCanonicalValue = "value-canary"
 
 func TestWorktreeCheckoutLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "checkout feature", false)
+	testWorktreeMutationLostResponse(t, "checkout feature", false, false)
 }
 
 func TestWorktreeCheckoutCreateLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "checkout -b feature", false)
+	testWorktreeMutationLostResponse(t, "checkout -b feature", false, false)
 }
 
 func TestWorktreeResetHardLostResponseRecoversExactOutcome(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "reset --hard", false)
+	testWorktreeMutationLostResponse(t, "reset --hard", false, false)
 }
 
 func TestWorktreeMutationRecoveryConvergesAfterConcurrentPublish(t *testing.T) {
-	testWorktreeMutationLostResponse(t, "reset --hard", true)
+	testWorktreeMutationLostResponse(t, "reset --hard", true, false)
 }
 
-func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentPublish bool) {
+func TestWorktreeMutationRecoveryAfterLostAcknowledgement(t *testing.T) {
+	testWorktreeMutationLostResponse(t, "reset --hard", false, true)
+}
+
+func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentPublish, loseAcknowledgement bool) {
 	t.Helper()
 	actualGit, err := exec.LookPath("git")
 	if err != nil {
@@ -792,6 +796,8 @@ func testWorktreeMutationLostResponse(t *testing.T, mutation string, concurrentP
 	calls := filepath.Join(fixture.testRoot, "mutation-calls")
 	marker := filepath.Join(fixture.testRoot, "service-completed")
 	failPrepare := filepath.Join(fixture.testRoot, "fail-reconciliation-once")
+	failAck := filepath.Join(fixture.testRoot, "lose-acknowledgement-once")
+	ackMarker := filepath.Join(fixture.testRoot, "acknowledgement-completed")
 	shim := `#!/bin/sh
 set -eu
 printf '%s\n' "${3-}" >> ` + worktreeShellQuote(calls) + `
@@ -799,6 +805,15 @@ if [ "${3-}" = prepare ] && [ -f ` + worktreeShellQuote(failPrepare) + ` ]; then
   rm ` + worktreeShellQuote(failPrepare) + `
   cat >/dev/null
   exit 71
+fi
+if [ "${3-}" = acknowledge ] && [ -f ` + worktreeShellQuote(failAck) + ` ]; then
+  rm ` + worktreeShellQuote(failAck) + `
+  reply=$("$ZP15_REAL_BINARY" "$@")
+  printf '%s\n' "$reply" > ` + worktreeShellQuote(ackMarker) + `
+  exec 9<>` + worktreeShellQuote(barrier) + `
+  IFS= read -r decision <&9
+  printf '%s\n' "$reply"
+  exit
 fi
 if [ "${3-}" != attach ]; then exec "$ZP15_REAL_BINARY" "$@"; fi
 IFS= read -r header
@@ -947,10 +962,18 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID|$mutatio
 		}
 		after, wantRevision = readState(), published.SharedRevision
 	}
-	if got := shell.runOK(t, "print -r -- sentinel"); got != "sentinel\n" {
+	logBefore, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shell.runOK(t, "_zp_worktree_precmd; _zp_worktree_line_finish; print -r -- sentinel"); got != "sentinel\n" {
 		t.Fatalf("next command output = %q", got)
 	}
-	wantResultCalls, wantPrepareCalls := 1, 1
+	logAfter, err := os.ReadFile(calls)
+	if err != nil || !bytes.Equal(logBefore, logAfter) {
+		t.Fatalf("automatic hooks invoked a helper while mutation was pending: %v", err)
+	}
+	wantResultCalls, wantPrepareCalls, wantAckRetries := 1, 1, 0
 	if mutation == "checkout feature" {
 		if err := os.WriteFile(failPrepare, nil, 0o600); err != nil {
 			t.Fatal(err)
@@ -966,6 +989,31 @@ print -r -- "$ZP_LAST_RUNTIME_STATUS|$ZP_LAST_RUNTIME_ERROR|$ZP_WORKTREE_LAST_ER
 		}
 		wantResultCalls++
 		wantPrepareCalls++
+	}
+	if loseAcknowledgement {
+		if err := os.WriteFile(failAck, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := shell.runOK(t, `() {
+functions[_zp_test_original_transition]=$functions[_zp_worktree_install_transition]
+typeset -gi _zp_test_apply_count=0
+_zp_worktree_install_transition() {
+  (( ++_zp_test_apply_count ))
+  _zp_test_original_transition "$@"
+}
+zsh-pro sync && return 88
+print -r -- "$ZP_WORKTREE_MUTATION_STATUS|${aliases[zp15_first_sync]-}|$_zp_test_apply_count"
+}`)
+		if got != "committed|print -r -- initial|1\n" {
+			t.Fatalf("lost acknowledgement left incorrect shell state: %q", got)
+		}
+		ack, err := os.ReadFile(ackMarker)
+		if err != nil || string(ack) != fmt.Sprintf("ZPWK 1 %d 1\n", wantRevision) {
+			t.Fatalf("service acknowledgement did not complete before reply loss: %q, %v", ack, err)
+		}
+		wantResultCalls++
+		wantPrepareCalls++
+		wantAckRetries++
 	}
 	got, syncStatus := shell.run(t, `() {
 functions[_zp_test_original_invoke]=$functions[_zp_worktree_invoke]
@@ -989,6 +1037,9 @@ print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
 		log, _ := os.ReadFile(calls)
 		t.Fatalf("recovered shell = (%d, %q), want %q; calls=%q", syncStatus, got, want, log)
 	}
+	if loseAcknowledgement && shell.runOK(t, `print -r -- "$_zp_test_apply_count"`) != "1\n" {
+		t.Fatal("acknowledgement retry applied a second transition")
+	}
 	final := readState()
 	var recordedAcknowledgements int
 	for _, receipt := range final.OperationReceipts {
@@ -1006,7 +1057,7 @@ print -r -- "$ZP_WORKTREE_APPLIED_REVISION|${aliases[zp15_first_sync]-}"
 	if err != nil || strings.Count(string(log), "mutate\n") != 1 ||
 		strings.Count(string(log), "mutation-result\n") != wantResultCalls ||
 		strings.Count(string(log), "prepare\n") != wantPrepareCalls ||
-		strings.Count(string(log), "acknowledge\n") != wantAcknowledgements ||
+		strings.Count(string(log), "acknowledge\n") != wantAcknowledgements+wantAckRetries ||
 		strings.Count(string(log), "create-ref\n") != wantRefCreations ||
 		recordedAcknowledgements != wantAcknowledgements ||
 		final.HeadRevision != wantRevision || len(final.Events) != len(after.Events) ||

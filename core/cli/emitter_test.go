@@ -102,7 +102,7 @@ type runtimeTokenSourceStub struct {
 	wantTransport uint64
 }
 
-func (source runtimeTokenSourceStub) resolveRuntimeToken(_ context.Context, _ string, revision, transport uint64) (model.ResolutionToken, error) {
+func (source runtimeTokenSourceStub) resolveRuntimeToken(_ context.Context, _, _ string, revision, transport uint64) (model.ResolutionToken, error) {
 	if revision != source.wantRevision || transport != source.wantTransport {
 		return "", errors.New("unexpected runtime token handle")
 	}
@@ -493,6 +493,32 @@ func TestRuntimeWorktreeFactoryBindsCanonicalDescriptorAndOwnsOnlyDuplicate(t *t
 	}
 	if !acknowledged.Acknowledged || acknowledged.AppliedRevision != pending.metadata.Revision {
 		t.Fatalf("rebound acknowledgement mismatch: %#v", acknowledged)
+	}
+	replayed, err := rebound.Acknowledge(context.Background(), response.credential, "descriptor-ack-08", pending.metadata.Revision, pending.metadata.Token, afterFrame)
+	if err != nil || replayed != acknowledged {
+		t.Fatalf("acknowledgement replay = (%#v, %v), want %#v", replayed, err, acknowledged)
+	}
+	wrongCapability, err := model.NewShellCapability(bytes.Repeat([]byte{0xcd}, model.ShellCapabilityBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongShell := response.credential
+	wrongShell.Capability = wrongCapability
+	for _, test := range []struct {
+		credential model.ShellCredential
+		operation  string
+		token      uint64
+		snapshot   []byte
+	}{
+		{wrongShell, "descriptor-ack-08", pending.metadata.Token, afterFrame},
+		{response.credential, "guessed-ack-08", pending.metadata.Token, afterFrame},
+		{response.credential, "descriptor-ack-08", pending.metadata.Token ^ 1, afterFrame},
+		{response.credential, "descriptor-ack-08", pending.metadata.Token, emptyFrame},
+	} {
+		got, err := rebound.Acknowledge(context.Background(), test.credential, test.operation, pending.metadata.Revision, test.token, test.snapshot)
+		if err == nil || got.Acknowledged {
+			t.Fatal("acknowledgement accepted mismatched replay authority")
+		}
 	}
 	if err := reboundCloser.Close(); err != nil {
 		t.Fatal(err)
