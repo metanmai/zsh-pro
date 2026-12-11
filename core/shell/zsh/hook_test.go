@@ -598,6 +598,7 @@ exit 0
 	calls := filepath.Join(dir, "calls")
 	const body = `
 source "$1" || exit 10
+add-zsh-hook -d zshexit _zp_worktree_detach
 typeset -g ZP_WORKTREE_ATTACHED=1
 typeset -g ZP_WORKTREE_SHELL_ID=${(l:64::a:)}
 typeset -g ZP_WORKTREE_CAPABILITY=${(l:64::b:)}
@@ -656,6 +657,7 @@ exit 0
 	calls := filepath.Join(dir, "calls")
 	const body = `
 source "$1" || exit 10
+add-zsh-hook -d zshexit _zp_worktree_detach
 typeset -g ZP_WORKTREE_ATTACHED=1 ZP_WORKTREE_ATTACHED_NOW=0 ZP_WORKTREE_CONFLICT_COUNT=0
 typeset -g ZP_WORKTREE_SHELL_ID=${(l:64::a:)}
 typeset -g ZP_WORKTREE_CAPABILITY=${(l:64::b:)}
@@ -710,11 +712,21 @@ typeset -g ZP_ACTIVE_REVERSE_FN=__zp_worktree_reverse_1_1
 typeset -g ZP_WORKTREE_ATTACHED=1 ZP_WORKTREE_ATTACHED_NOW=1 ZP_WORKTREE_APPLIED_REVISION=7
 typeset -g ZP_WORKTREE_SHELL_ID=${(l:64::a:)} ZP_WORKTREE_CAPABILITY=${(l:64::b:)}
 typeset -g ZP_WORKTREE_REPLY_PROTOCOL=1 ZP_WORKTREE_REPLY_COMPLETE=1 ZP_WORKTREE_CONFLICT_TOKEN=private-token
+typeset -g lifecycle=''
+_zp_worktree_publish_impl() { lifecycle+=publish; }
+_zp_worktree_pull_impl() { lifecycle+=pull; }
+_zp_worktree_invoke() {
+  [[ "$1:$3" == attach:release && $lifecycle == publishpull && ${+ZP_WORKTREE_CAPABILITY} == 1 ]] || return 1
+  lifecycle+=release
+  : ${(P)2::=ZPWL 1}
+}
 deactivate || exit 11
+[[ $lifecycle == publishpullrelease && $ZP_LAST_RUNTIME_STATUS == 0 ]] || exit 18
 [[ ${+WORKTREE_DEACTIVATE_ENV} == 0 && ${+aliases[worktree-deactivate-alias]} == 0 ]] || exit 12
 [[ ${+functions[__zp_worktree_reverse_1_1]} == 0 && ${+ZP_ACTIVE_REVERSE_FN} == 0 ]] || exit 13
 [[ ${+functions[_ordinary_user_function]} == 1 ]] || exit 14
 [[ "${precmd_functions[(r)_zp_worktree_precmd]-}" != _zp_worktree_precmd ]] || exit 15
+[[ "${zshexit_functions[(r)_zp_worktree_detach]-}" != _zp_worktree_detach ]] || exit 19
 for name in ZP_WORKTREE_SHELL_ID ZP_WORKTREE_CAPABILITY ZP_WORKTREE_ATTACHED ZP_WORKTREE_APPLIED_REVISION ZP_WORKTREE_BASELINE_FIELDS ZP_WORKTREE_REPLY_PROTOCOL ZP_WORKTREE_REPLY_COMPLETE ZP_WORKTREE_CONFLICT_TOKEN; do
   (( ${+parameters[$name]} == 0 )) || exit 16
 done
