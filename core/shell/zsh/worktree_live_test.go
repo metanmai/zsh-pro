@@ -864,15 +864,24 @@ zsh-pro sync || return 10
 mutation_started=$EPOCHREALTIME
 zsh-pro `+mutation+`
 mutation_rc=$?
-(( EPOCHREALTIME - mutation_started <= 0.250 )) || return 81
-(( mutation_rc != 0 )) || return 82
+mutation_elapsed=$(( EPOCHREALTIME - mutation_started ))
 [[ "${parameters[ZP_WORKTREE_MUTATION_OPERATION_ID]-}" != *export* ]] || return 83
-print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
+print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID|$mutation_elapsed|$mutation_rc"
 }
 `, time.Second)
+	reply, replyErr := os.ReadFile(marker)
+	if replyErr != nil {
+		diagnostic, _ := os.ReadFile(marker + ".error")
+		log, _ := os.ReadFile(calls)
+		t.Fatalf("%s service did not finish before transport interruption: rc=%d output=%q calls=%q diagnostic=%q marker=%v",
+			mutation, rc, out, log, diagnostic, replyErr)
+	}
 	fields := strings.Split(strings.TrimSpace(out), "|")
-	if rc != 0 || len(fields) != 2 || fields[0] != "mutation outcome pending; run zsh-pro sync" || fields[1] == "" {
+	if rc != 0 || len(fields) != 4 || fields[0] != "mutation outcome pending; run zsh-pro sync" || fields[1] == "" || fields[3] == "0" {
 		t.Fatalf("%s did not preserve pending truth within 250ms: rc=%d output=%q", mutation, rc, out)
+	}
+	if elapsed, err := strconv.ParseFloat(fields[2], 64); err != nil || elapsed > 0.250 {
+		t.Fatalf("%s service completed but shell exceeded 250ms: elapsed=%q error=%v", mutation, fields[2], err)
 	}
 	if runtime.GOOS == "linux" {
 		if children := processChildren(t, shell.cmd.Process.Pid); len(children) != 0 {
@@ -894,9 +903,8 @@ print -r -- "$ZP_WORKTREE_LAST_ERROR|$ZP_WORKTREE_MUTATION_OPERATION_ID"
 		diagnostic, _ := os.ReadFile(marker + ".error")
 		t.Fatalf("durable mutation = %s/%d, want %s/%d (%s)", after.Branch, after.HeadRevision, wantBranch, wantRevision, diagnostic)
 	}
-	reply, err := os.ReadFile(marker)
-	if err != nil || string(reply) != fmt.Sprintf("ZPWM 1 1 0 %d\n", wantRevision) {
-		t.Fatalf("service did not complete before reply loss: %q, %v", reply, err)
+	if string(reply) != fmt.Sprintf("ZPWM 1 1 0 %d\n", wantRevision) {
+		t.Fatalf("service did not return the exact durable outcome: %q", reply)
 	}
 	receipts := 0
 	for _, receipt := range after.OperationReceipts {
@@ -1574,7 +1582,7 @@ func TestWorktreeTwoShellEndToEnd(t *testing.T) {
 		t.Fatalf("worktree commit output = %q", output)
 	}
 	branchBefore := shellA.runOK(t, "zsh-pro branch")
-	for _, invalid := range []string{"zsh-pro checkout", "zsh-pro checkout -b", "zsh-pro config set auto-apply"} {
+	for _, invalid := range []string{"zsh-pro checkout", "zsh-pro checkout -b", "zsh-pro checkout '#invalid'", "zsh-pro config set auto-apply"} {
 		if _, rc := shellA.run(t, invalid); rc != 2 {
 			t.Fatalf("incomplete command %q exit = %d, want 2", invalid, rc)
 		}
@@ -1582,7 +1590,30 @@ func TestWorktreeTwoShellEndToEnd(t *testing.T) {
 	if branchAfter := shellA.runOK(t, "zsh-pro branch"); branchAfter != branchBefore {
 		t.Fatal("incomplete worktree commands changed branch state")
 	}
-	shellA.runOK(t, "zsh-pro checkout -b feature >/dev/null; zsh-pro branch topic >/dev/null; zsh-pro checkout main >/dev/null")
+	reconciledMutation := func(command, wantBranch string) {
+		t.Helper()
+		result, rc := shellA.run(t, `() {
+local mutation_status=0
+`+command+` >/dev/null || mutation_status=$?
+print -r -- "${ZP_WORKTREE_LAST_ERROR-}"
+return "$mutation_status"
+}`)
+		if rc != 0 {
+			switch strings.TrimSpace(result) {
+			case "mutation outcome pending; run zsh-pro sync", "mutation committed; shell reconciliation pending; run zsh-pro sync":
+				shellA.runOK(t, "zsh-pro sync")
+			default:
+				t.Fatalf("%s returned %d: %q", command, rc, result)
+			}
+		}
+		got := shellA.runOK(t, "zsh-pro status")
+		if !strings.Contains(got, "branch: "+wantBranch+"\n") {
+			t.Fatalf("%s shared status = %q, want branch %q", command, got, wantBranch)
+		}
+	}
+	reconciledMutation("zsh-pro checkout -b feature", "feature")
+	shellA.runOK(t, "zsh-pro branch topic >/dev/null")
+	reconciledMutation("zsh-pro checkout main", "main")
 	shellA.runOK(t, "alias demo_race='print -r -- dirty-before-checkout'")
 	if _, rc := shellA.run(t, "zsh-pro checkout feature >/dev/null"); rc == 0 {
 		t.Fatal("dirty checkout unexpectedly succeeded")
@@ -1591,11 +1622,12 @@ func TestWorktreeTwoShellEndToEnd(t *testing.T) {
 	if !strings.Contains(status, "branch: main\n") || !strings.Contains(status, "dirty identities:") {
 		t.Fatalf("dirty checkout status = %q", status)
 	}
-	resetState := strings.TrimSpace(shellA.runOK(t, "zsh-pro reset --hard >/dev/null; rc=$?; print -r -- \"$rc|${aliases[demo_race]-unset}|${(q)ZP_WORKTREE_LAST_ERROR}\""))
-	if resetState != "0|print -r -- winner-a|''" {
+	reconciledMutation("zsh-pro reset --hard", "main")
+	resetState := strings.TrimSpace(shellA.runOK(t, `print -r -- "${aliases[demo_race]-unset}|${(q)ZP_WORKTREE_LAST_ERROR}"`))
+	if resetState != "print -r -- winner-a|''" {
 		t.Fatalf("parent-shell reset convergence = %q; status=%q; durable=%s", resetState, shellA.runOK(t, "zsh-pro status"), worktreeShellStateShape(t, runtimeRoot, partsA[2]))
 	}
-	shellA.runOK(t, "zsh-pro checkout feature >/dev/null")
+	reconciledMutation("zsh-pro checkout feature", "feature")
 
 	shellB.runOK(t, "deactivate; [[ ${+DEMO_SHARED_ENV} == 0 && ${+aliases[demo_seed]} == 0 && ${+aliases[demo.live]} == 0 && ${+ZP_ACTIVE_REVERSE_FN} == 0 && ${+ZP_WORKTREE_CAPABILITY} == 0 && $BUFFER == buffer-b ]]; deactivate")
 	if output := shellB.runOK(t, "print -r -- usable-after-deactivate"); output != "usable-after-deactivate\n" {

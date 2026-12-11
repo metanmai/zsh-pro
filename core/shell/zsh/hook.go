@@ -859,7 +859,7 @@ _zp_worktree_close_transport_fd() {
 }
 
 _zp_worktree_close_coproc_endpoints() {
-	local deadline="$1" mode="$2" sink=''
+	local deadline="$1" mode="$2" sink='' remaining
 	if [[ "$mode" == replace ]]; then
 		# Replacing the active coprocess closes zsh's special endpoints for the
 		# helper. Read the inert child's EOF before reaping it so zsh retains the
@@ -873,7 +873,10 @@ _zp_worktree_close_coproc_endpoints() {
 	fi
 	# Reading EOF releases both of zsh's special coprocess endpoints without
 	# enumerating the process descriptor table.
-	IFS= read -r -p sink 2>/dev/null || :
+	remaining=$(( deadline - EPOCHREALTIME ))
+	(( remaining > 0 )) || return 124
+	IFS= read -r -p -t "$remaining" sink 2>/dev/null || :
+	_zp_worktree_budget_check "$deadline"
 }
 
 _zp_worktree_close_owned_fd() {
@@ -914,11 +917,19 @@ _zp_worktree_reap_exited_pid() {
 
 _zp_worktree_abort_transport() {
 	local deadline="$1" termination_deadline="$2" name pid state_name job_name now
-	local kill_deadline=$(( deadline - 0.010 ))
+	local kill_deadline=$(( deadline - 0.016 )) cleanup_deadline=$(( deadline - 0.006 ))
 	local -a pid_names=(writer_pid helper_pid closer_pid)
 	_zp_worktree_close_transport_fd write_fd
 	_zp_worktree_close_transport_fd read_fd
-	_zp_worktree_close_coproc_endpoints "$deadline" replace || :
+	if (( ${coproc_pending-1} )); then
+		if [[ "$closer_state" == created ]]; then
+			if _zp_worktree_close_coproc_endpoints "$kill_deadline" drain && (( ${+coproc_pending} )); then
+				coproc_pending=0
+			fi
+		elif _zp_worktree_close_coproc_endpoints "$kill_deadline" replace && (( ${+coproc_pending} )); then
+			coproc_pending=0
+		fi
+	fi
 	_zp_worktree_reap_exited_pid writer_pid frame_rc writer_state writer_job || :
 	_zp_worktree_reap_exited_pid helper_pid wait_rc helper_state helper_job || :
 	_zp_worktree_reap_exited_pid closer_pid '' closer_state closer_job || :
@@ -950,7 +961,7 @@ _zp_worktree_abort_transport() {
 		_zp_worktree_reap_exited_pid closer_pid '' closer_state closer_job || :
 		(( writer_pid == 0 && helper_pid == 0 && closer_pid == 0 )) && return 124
 		now="${EPOCHREALTIME-0}"
-		(( now < deadline )) || break
+		(( now < cleanup_deadline )) || break
 	done
 	_zp_worktree_reap_exited_pid writer_pid frame_rc writer_state writer_job || :
 	_zp_worktree_reap_exited_pid helper_pid wait_rc helper_state helper_job || :
@@ -966,10 +977,10 @@ _zp_worktree_invoke() {
   local identity_kind="$7" identity_name="$8" apply_name="$9" reverse_name="${10}"
   local baseline_fields="${11}" baseline_counts="${12}" current_fields="${13}" current_counts="${14}"
 	local deadline="${15}"
-	local termination_deadline=$(( deadline - 0.025 ))
+	local termination_deadline=$(( deadline - 0.032 ))
 	local captured='' line='' rc=1 xtrace_was_on=0 history_pushed=0 helper_pid=0 writer_pid=0 closer_pid=0
 	local helper_job=0 writer_job=0 closer_job=0 helper_state=cleared writer_state=cleared closer_state=cleared
-	local read_fd=-1 write_fd=-1 remaining wait_rc=0 frame_rc=0
+	local read_fd=-1 write_fd=-1 remaining wait_rc=0 frame_rc=0 coproc_pending=0
 	local ZP_WORKTREE_CALL_CAPABILITY=''
 	: ${(P)result_name::=}
 	{
@@ -999,6 +1010,7 @@ _zp_worktree_invoke() {
 				;;
 			*) return 2 ;;
 		esac
+		coproc_pending=1
 		helper_pid=$!
 		[[ "$helper_pid" == <-> ]] && (( helper_pid > 1 )) || { helper_pid=0; helper_job=0; helper_state=cleared; return 1; }
 		helper_job="${(k)jobstates[(r)*:${helper_pid}=*]}"
@@ -1007,6 +1019,7 @@ _zp_worktree_invoke() {
 		exec {write_fd}>&p || return 1
 		exec {read_fd}<&p || return 1
 		_zp_worktree_close_coproc_endpoints "$termination_deadline" replace || return $?
+		coproc_pending=0
 		( _zp_worktree_write_frame "$operation" "$mode" "$operation_id" "$revision" "$token" "$identity_kind" "$identity_name" "$apply_name" "$reverse_name" "$baseline_fields" "$baseline_counts" "$current_fields" "$current_counts" "$deadline" ) >&$write_fd &
 		writer_pid=$!
 		[[ "$writer_pid" == <-> ]] && (( writer_pid > 1 )) || { writer_pid=0; writer_job=0; writer_state=cleared; return 1; }
@@ -1046,7 +1059,7 @@ _zp_worktree_invoke() {
 			: ${(P)result_name::=$captured}
 		fi
 	} always {
-		if (( write_fd >= 0 || read_fd >= 0 || helper_pid > 0 || writer_pid > 0 || closer_pid > 0 )); then
+		if (( coproc_pending || write_fd >= 0 || read_fd >= 0 || helper_pid > 0 || writer_pid > 0 || closer_pid > 0 )); then
 			_zp_worktree_abort_transport "$deadline" "$termination_deadline" || :
 		fi
 		captured='' line='' ZP_WORKTREE_CALL_CAPABILITY='' operation_id='' token='' deadline='' termination_deadline='' remaining=''
