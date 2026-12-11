@@ -1121,3 +1121,19 @@ func TestWorktreeSecurityFaultMatrix(t *testing.T) {
 	t.Run("malformed canonical and state symlink", TestStateStoreRejectsMalformedCanonicalAndStateSymlink)
 	t.Run("callback failure writes nothing", TestStateStoreTransactionCallbackErrorDoesNotWrite)
 }
+
+func TestMutationOperationJournalDurabilityFaultMatrix(t *testing.T) {
+	h, repository := workflowServiceHarness(t)
+	repository.branches["feature"] = strings.Repeat("b", 40)
+	repository.documents[repository.branches["feature"]] = serviceCommitted("feature")
+	h.store.faults.beforeRename = func() error {
+		info, err := os.Stat(filepath.Join(h.root, "worktree-operation"))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("authenticated journal before canonical rename: %v, %v", info, err)
+		}
+		return ErrRecoveryRequired
+	}
+	if err := h.service.Checkout(context.Background(), "feature", false); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("checkout before rename = %v", err)
+	}
+}

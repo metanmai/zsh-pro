@@ -506,3 +506,10 @@ func TestEqualLiveStatesIsOrderIndependentAndValueExact(t *testing.T) {
 		return states
 	})
 }
+
+func TestMutationReceiptSchemaIsSemanticNotPredictive(t *testing.T) {
+	field, ok := reflect.TypeOf(OperationReceipt{}).FieldByName("Mutation")
+	if !ok || field.Type.Kind() != reflect.Pointer || field.Type.Elem().NumField() != 2 {
+		t.Fatal("mutation receipt must carry exactly its semantic verb and revision")
+	}
+}

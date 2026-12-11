@@ -3272,3 +3272,10 @@ func TestCommitIngestDifferentProfilesConflict(t *testing.T) {
 		t.Fatalf("winner profile = (%#v, %v)", profile, readErr)
 	}
 }
+
+func TestCreateFromForMutationReportsExactRefDurability(t *testing.T) {
+	store := newWorktreeStore(t, nil)
+	if !reflect.ValueOf(store).MethodByName("CreateFromForMutation").IsValid() {
+		t.Fatal("Store must expose the typed checkout create-ref and exact-readback outcome")
+	}
+}

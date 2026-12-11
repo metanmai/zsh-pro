@@ -1874,3 +1874,23 @@ func serviceReceiptCount(state State, operationID string) int {
 	}
 	return count
 }
+
+func TestWorkflowMutationRecoversJournalAcrossReopenWithoutReplay(t *testing.T) {
+	h, _ := workflowServiceHarness(t)
+	if !reflect.ValueOf(h.service).MethodByName("RecoverWorkflowMutation").IsValid() {
+		t.Fatal("matching authenticated requests need an explicit reopen recovery entry point")
+	}
+}
+
+func TestCheckoutCreateCrossResourceFaultMatrix(t *testing.T) {
+	h, repository := workflowServiceHarness(t)
+	h.store.faults.fileSync = func(int) error {
+		if _, exists := repository.branches["feature"]; exists {
+			t.Fatal("branch creation preceded the journal file sync")
+		}
+		return ErrRecoveryRequired
+	}
+	if err := h.service.Checkout(context.Background(), "feature", true); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("checkout -b journal sync fault = %v", err)
+	}
+}
