@@ -641,7 +641,9 @@ deactivate || exit 56
 print -r -- next-command-usable
 exit
 `
-			cmd := exec.Command(zshPath, "-f", "-i")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, zshPath, "-f", "-i", "+o", "zle", "-s")
 			cmd.Stdin = strings.NewReader(body)
 			output, runErr := cmd.CombinedOutput()
 			if bytes.Contains(output, []byte("readonly-secret-value")) {

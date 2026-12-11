@@ -721,9 +721,9 @@ _zp_worktree_write_scalar_record() {
 }
 
 _zp_worktree_write_snapshot_records() {
-  local tag="$1" fields_name="$2" counts_name="$3" deadline="$4" value marker LC_ALL=C
-  local -i offset=0 count length index end addition snapshot_bytes=0 snapshot_records=0
-  local -a fields counts
+  local tag="$1" fields_name="$2" counts_name="$3" deadline="$4" payload marker LC_ALL=C
+  local -i offset=0 count length end addition snapshot_bytes=0 snapshot_records=0
+  local -a fields counts record
   _zp_worktree_budget_check "$deadline" || return 124
   fields=("${(@P)fields_name}")
   counts=("${(@P)counts_name}")
@@ -741,23 +741,16 @@ _zp_worktree_write_snapshot_records() {
       E) (( end == ${#fields} && count == 1 )) || return 1 ;;
       *) return 1 ;;
     esac
-    length=0
-    for (( index=offset + 1; index <= end; ++index )); do
-      value="${fields[$index]}"
-      (( length <= 2097152 - ${#value} - 1 )) || return 1
-      (( length += ${#value} + 1 ))
-    done
+    record=("${(@)fields[$(( offset + 1 )),$end]}")
+    payload="${(pj:\0:)record}"$'\0'
+    length=${#payload}
     _zp_worktree_budget_check "$deadline" || return 124
     (( snapshot_bytes <= 2097152 - length )) || return 1
     (( snapshot_bytes += length ))
     addition=$(( ${#tag} + 1 + ${#length} + 1 + length + 1 ))
     (( ZP_WORKTREE_FRAME_BYTES <= 2101248 - addition )) || return 1
     (( ZP_WORKTREE_FRAME_BYTES += addition, ++ZP_WORKTREE_FRAME_RECORDS_WRITTEN ))
-    builtin printf '%s %s\n' "$tag" "$length"
-    for (( index=offset + 1; index <= end; ++index )); do
-      builtin printf '%s\0' "${fields[$index]}"
-    done
-    builtin printf '\n'
+    builtin printf '%s %s\n%s\n' "$tag" "$length" "$payload"
     offset=$end
   done
   (( offset == ${#fields} && snapshot_records <= 10000 && snapshot_bytes <= 2097152 ))
