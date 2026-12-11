@@ -134,7 +134,8 @@ export API_KEY="`+secretLiteral+`"
 		}
 	}
 	if apiEntry == nil {
-		t.Fatalf("API_KEY entry missing from the read-back profile: %#v", back.Entries)
+		t.Errorf("API_KEY entry missing from the read-back profile: %#v", back.Entries)
+		return
 	}
 	if apiEntry.Secret == nil {
 		t.Fatalf("API_KEY entry has no SecretRef after exclusion: %#v", *apiEntry)

@@ -118,7 +118,8 @@ func TestWorktreeSyntaxOwnedByEmit(t *testing.T) {
 		}
 	}
 	if method == nil {
-		t.Fatal("RegenerateWorktree method not found")
+		t.Error("RegenerateWorktree method not found")
+		return
 	}
 	emitCalls := map[string]bool{}
 	ast.Inspect(method.Body, func(node ast.Node) bool {

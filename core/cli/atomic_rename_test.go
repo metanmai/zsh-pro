@@ -211,7 +211,8 @@ func TestAtomicRenameDarwinKeepsSyscallPointersAlive(t *testing.T) {
 		}
 	}
 	if platform == nil {
-		t.Fatal("Darwin adapter lacks atomicRenameAtWithSyscallPlatform")
+		t.Error("Darwin adapter lacks atomicRenameAtWithSyscallPlatform")
+		return
 	}
 	var rawCallEnd token.Pos
 	keepAlive := map[string]token.Pos{}
@@ -349,7 +350,8 @@ func auditAtomicRenamePlatformAST(t *testing.T, path string) {
 		}
 	}
 	if platform == nil {
-		t.Fatal("Linux adapter lacks atomicRenameAtWithSyscallPlatform")
+		t.Error("Linux adapter lacks atomicRenameAtWithSyscallPlatform")
+		return
 	}
 	rawCalls := 0
 	forbidden := map[string]bool{"Rename": true, "Renameat": true, "Link": true, "Linkat": true, "Unlink": true, "Unlinkat": true, "Remove": true, "RemoveAll": true}
