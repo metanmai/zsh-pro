@@ -49,6 +49,8 @@ The focused shell and CLI gates passed in WSL, including the CLI race filter, ad
 
 The first three-operation diagnostic stress rerun passed 20 repetitions. A later 80-case run had one reconciliation timeout at the acknowledgement step after result and prepare consumed 146 ms. The shell retained the original committed revision and reported reconciliation pending. The deliberate acknowledgement-loss coverage passes three focused repetitions.
 
+On `bad84fa`, a WSL-native stress run passed 97 of 100 cases with bounded Go build parallelism. One checkout with branch creation and one reset reached the transport cutoff at about 220 ms before the real service reported completion, and one lost-acknowledgement case reached the cutoff before its acknowledgement barrier. These three runs met the parent deadline but could not verify post-completion reply loss.
+
 ## Consolidated closure evidence
 
 | Review blocker | Evidence |
