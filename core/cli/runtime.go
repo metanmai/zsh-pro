@@ -16,6 +16,7 @@ import (
 
 	"zsh-pro/core/model"
 	"zsh-pro/core/shell"
+	"zsh-pro/core/worktree"
 )
 
 const DefaultWorktreeTransitionBudget = 250 * time.Millisecond
@@ -221,9 +222,18 @@ func (c *CLI) runRuntimeWorktree(args []string, stdout, stderr io.Writer) int {
 		switch operation {
 		case "attach":
 			var attached runtimeAttachCredential
-			attached, err = runtime.Attach(ctx, credential, frame.operationID, frame.current)
+			release := frame.mode == "release"
+			attached, err = runtime.Attach(ctx, credential, frame.operationID, frame.current, release)
+			if release && errors.Is(err, worktree.ErrNeedsReconcile) {
+				reply, err = []byte("ZPWL 1 reconcile\n"), nil
+				break
+			}
 			if err == nil {
-				reply, err = encodeRuntimeAttachResult(attached.result)
+				if release {
+					reply = []byte("ZPWL 1\n")
+				} else {
+					reply, err = encodeRuntimeAttachResult(attached.result)
+				}
 			}
 		case "publish":
 			var baseline model.LiveSnapshot
@@ -479,7 +489,15 @@ func (frame runtimeWorktreeFrame) validateShape(seen map[int]bool) error {
 			}
 			return nil
 		}
-		if frame.mode != "commit" || !require(append(credentialTags, worktreeRecordMode, worktreeRecordCurrent)...) || !only(append(credentialTags, worktreeRecordMode, worktreeRecordCurrent)...) {
+		tags := append(credentialTags, worktreeRecordMode)
+		switch frame.mode {
+		case "commit":
+			tags = append(tags, worktreeRecordCurrent)
+		case "release":
+		default:
+			return errors.New("runtime worktree frame is invalid")
+		}
+		if !require(tags...) || !only(tags...) {
 			return errors.New("runtime worktree frame is invalid")
 		}
 	case "publish":
@@ -505,7 +523,7 @@ func (frame runtimeWorktreeFrame) validateShape(seen map[int]bool) error {
 	default:
 		return errors.New("runtime worktree frame is invalid")
 	}
-	if frame.operationID == "" || len(frame.current) == 0 {
+	if frame.operationID == "" || (frame.mode != "release" && len(frame.current) == 0) {
 		return errors.New("runtime worktree frame is invalid")
 	}
 	return nil

@@ -99,6 +99,39 @@ func TestRuntimeWorktreeAttachAllocationAndCredentialForwarding(t *testing.T) {
 	}
 }
 
+func TestRuntimeAttachReleaseLifecycle(t *testing.T) {
+	root := runtimeWorktreeTestRoot(t)
+	spy := &runtimeTestWorktree{}
+	authority := &runtimeTestAuthority{runtime: spy}
+	program := NewWithWorktree(nil, nil, NotReadyEmitter(), authority, nil)
+	minimal := []runtimeTestRecord{
+		{tag: 1, payload: []byte("attach")},
+		{tag: 2, payload: []byte("release")},
+		{tag: 3, payload: []byte(strings.Repeat("a", 64))},
+		{tag: 4, payload: []byte(strings.Repeat("b", 64))},
+		{tag: 5, payload: []byte("release-operation")},
+	}
+	release := runtimeTestFrame(t, minimal...)
+	if code, stdout, stderr := runRuntimeWorktreeWithStdin(t, program, root, release, "attach"); code != 0 || stdout != "ZPWL 1\n" || stderr != "" {
+		t.Fatalf("release = (%d, %q, %q)", code, stdout, stderr)
+	}
+	if !spy.release || spy.operationID != "release-operation" || len(spy.frame) != 0 {
+		t.Fatal("release authority was not forwarded in the existing attach operation")
+	}
+	for _, records := range [][]runtimeTestRecord{
+		minimal[:4],
+		append(append([]runtimeTestRecord(nil), minimal...), minimal[4]),
+		append(append([]runtimeTestRecord(nil), minimal...), runtimeTestRecord{tag: 32, payload: []byte("unexpectedsnapshot")}),
+	} {
+		if code, stdout, _ := runRuntimeWorktreeWithStdin(t, program, root, runtimeTestFrame(t, records...), "attach"); code == 0 || stdout != "" {
+			t.Fatalf("malformed release accepted: (%d, %q)", code, stdout)
+		}
+	}
+	if authority.bindCount != 1 {
+		t.Fatal("malformed release bound runtime authority")
+	}
+}
+
 func TestRuntimeAttachReplyCarriesReconcileState(t *testing.T) {
 	const valueCanary = "attach-snapshot-value-must-not-cross"
 	const capabilityCanary = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -647,10 +680,12 @@ type runtimeTestWorktree struct {
 	frame          []byte
 	preparePayload runtimePatchPayload
 	publishResult  model.PublishResult
+	release        bool
 }
 
-func (runtime *runtimeTestWorktree) Attach(_ context.Context, credential model.ShellCredential, operationID string, frame []byte) (runtimeAttachCredential, error) {
+func (runtime *runtimeTestWorktree) Attach(_ context.Context, credential model.ShellCredential, operationID string, frame []byte, release bool) (runtimeAttachCredential, error) {
 	runtime.attachCalls++
+	runtime.release = release
 	runtime.credential, runtime.operationID, runtime.frame = credential, operationID, append([]byte(nil), frame...)
 	return runtimeAttachCredential{result: model.AttachResult{Revision: 1, Attached: true}, credential: credential}, nil
 }

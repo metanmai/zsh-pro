@@ -135,13 +135,18 @@ func TestStateRevisionTransitionReceiptAndGarbageCollectionValidation(t *testing
 	shell.LastActiveRevision = 0
 	state.HeadRevision = 10
 	state.Shells["shell-1"] = shell
-	if !CanGarbageCollectShell(state, "shell-1") {
-		t.Fatal("clean inactive shell was not garbage-collectable")
+	if CanGarbageCollectShell(state, "shell-1") {
+		t.Fatal("clean inactive shell without a release was garbage-collectable")
 	}
-	shell.UnpublishedDelta = []model.LiveChange{{Kind: model.LiveUpdate, Identity: shell.CaptureBaseline[0].Identity, Value: model.ScalarLiveValue("keep")}}
+	shell = retiredShell(shell, state.HeadRevision)
+	state.Shells["shell-1"] = shell
+	if !CanGarbageCollectShell(state, "shell-1") {
+		t.Fatal("detached shell was not garbage-collectable")
+	}
+	shell.Behind = true
 	state.Shells["shell-1"] = shell
 	if CanGarbageCollectShell(state, "shell-1") {
-		t.Fatal("shell with unpublished delta was garbage-collectable")
+		t.Fatal("detached shell containing active state was garbage-collectable")
 	}
 
 	state = validStateFixture(t)

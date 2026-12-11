@@ -774,6 +774,7 @@ _zp_worktree_write_frame() {
   [[ -z "$current_counts" ]] || current_records=${#${(P)current_counts}}
   case "$operation:$mode" in
     attach:allocate) record_count=3 ;;
+    attach:release) record_count=6 ;;
     attach:commit) record_count=$(( 6 + current_records )) ;;
     publish:*) record_count=$(( 6 + baseline_records + current_records )) ;;
     prepare:*) record_count=$(( 8 + current_records )) ;;
@@ -812,7 +813,7 @@ _zp_worktree_write_frame() {
   if [[ "$operation" == publish ]]; then
     _zp_worktree_write_snapshot_records 31 "$baseline_fields" "$baseline_counts" "$deadline" || return $?
   fi
-  if [[ "$mode" != allocate ]]; then
+  if [[ "$mode" != allocate && "$mode" != release ]]; then
     _zp_worktree_write_snapshot_records 32 "$current_fields" "$current_counts" "$deadline" || return $?
   fi
   # The exact final wire record remains 255 0 plus its empty payload line.
@@ -1286,12 +1287,52 @@ _zp_worktree_resolve_shared() {
 	_zp_worktree_protected_call _zp_worktree_resolve_shared_impl "$deadline"
 }
 
+_zp_worktree_detach() {
+	local mode="${1-exit}" deadline="${2-}" response='' operation_id=''
+	if [[ "$mode" != protected ]]; then
+		(( ${ZP_WORKTREE_ATTACHED-0} )) || return 0
+		deadline="${ZP_WORKTREE_TRANSITION_DEADLINE-}"
+		[[ -n "$deadline" ]] || _zp_worktree_budget_begin deadline || { [[ "$mode" == exit ]]; return $?; }
+		if _zp_worktree_protected_call _zp_worktree_detach protected "$deadline" "$mode"; then
+			return 0
+		fi
+		[[ "$mode" == exit ]]
+		return $?
+	fi
+
+	# Once publication succeeds, keep its release ID across response loss.
+	# Capture again before replay so a retry cannot retire newer local edits.
+	if [[ "$ZP_WORKTREE_ATTACH_OPERATION_ID" == release-* ]]; then
+		_zp_worktree_capture "$deadline" || return $?
+		local -i match_status=0
+		_zp_worktree_capture_matches_baseline "$deadline" || match_status=$?
+		_ZP_WORKTREE_CAPTURE_FIELDS=() _ZP_WORKTREE_CAPTURE_COUNTS=()
+		(( match_status == 0 )) || return 1
+	else
+		_zp_worktree_publish_impl "$deadline" || return $?
+		if [[ "$3" == deactivate ]]; then
+			_zp_worktree_pull_impl "$deadline" || return $?
+		fi
+		_zp_worktree_next_operation operation_id
+		typeset -g ZP_WORKTREE_ATTACH_OPERATION_ID="release-$operation_id"
+	fi
+	if ! _zp_worktree_invoke attach response release "$ZP_WORKTREE_ATTACH_OPERATION_ID" '' '' '' '' '' '' '' '' '' '' "$deadline"; then
+		return 1
+	fi
+	case "$response" in
+		('ZPWL 1') _zp_worktree_disable ;;
+		('ZPWL 1 reconcile') unset ZP_WORKTREE_ATTACH_OPERATION_ID; return 1 ;;
+		(*) return 1 ;;
+	esac
+}
+
 _zp_worktree_disable() {
 	# Deactivation is terminal-local: remove the cooperative safe-boundary hooks
 	# before erasing the credential pair so the next prompt cannot immediately
 	# attach and reapply the shared projection.
 	autoload -Uz add-zsh-hook
 	add-zsh-hook -d precmd _zp_worktree_precmd 2>/dev/null || :
+	add-zsh-hook -d zshexit _zp_worktree_detach 2>/dev/null || :
 	if (( ${+widgets} )); then
 		autoload -Uz add-zle-hook-widget
 		add-zle-hook-widget -d line-finish _zp_worktree_line_finish 2>/dev/null || :
@@ -1504,6 +1545,10 @@ deactivate() {
 				return 0
 			fi
 		fi
+		if ! _zp_worktree_detach deactivate; then
+			_zp_runtime_error 1 "worktree retirement failed; run deactivate again"
+			return 0
+		fi
 		if _zp_worktree_dispatcher_installed && [[ "${ZP_ACTIVE_REVERSE_FN-}" == __zp_worktree_reverse_* ]]; then
 			if _zp_worktree_protected_call _zp_run_retained_reverse "$ZP_ACTIVE_REVERSE_FN"; then
 				_zp_worktree_disable
@@ -1593,6 +1638,8 @@ status() {
 autoload -Uz add-zsh-hook
 add-zsh-hook -d precmd _zp_worktree_precmd 2>/dev/null || :
 add-zsh-hook precmd _zp_worktree_precmd
+add-zsh-hook -d zshexit _zp_worktree_detach 2>/dev/null || :
+add-zsh-hook zshexit _zp_worktree_detach
 if (( ${+widgets} )); then
   autoload -Uz add-zle-hook-widget
   add-zle-hook-widget -d line-finish _zp_worktree_line_finish 2>/dev/null || :

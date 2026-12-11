@@ -46,7 +46,7 @@ type RuntimeTransitionEmitter interface {
 // RuntimeWorktree is deliberately limited to the five credential-bearing
 // shell runtime operations.
 type RuntimeWorktree interface {
-	Attach(context.Context, model.ShellCredential, string, []byte) (runtimeAttachCredential, error)
+	Attach(context.Context, model.ShellCredential, string, []byte, bool) (runtimeAttachCredential, error)
 	Publish(context.Context, model.ShellCredential, string, uint64, model.LiveSnapshot, []byte) (model.PublishResult, error)
 	Prepare(context.Context, model.ShellCredential, string, uint64, []byte, string, string) (runtimePatchPayload, error)
 	Acknowledge(context.Context, model.ShellCredential, string, uint64, uint64, []byte) (model.AcknowledgeResult, error)
@@ -55,6 +55,7 @@ type RuntimeWorktree interface {
 
 type runtimeWorktreeService interface {
 	Attach(context.Context, model.AttachRequest) (model.AttachResult, error)
+	Release(context.Context, model.ShellCredential, string) error
 	Publish(context.Context, model.PublishRequest) (model.PublishResult, error)
 	PreparePull(context.Context, model.PreparePullRequest) (model.PreparePullResult, error)
 	Acknowledge(context.Context, model.AcknowledgeRequest) (model.AcknowledgeResult, error)
@@ -131,9 +132,12 @@ func (factory RuntimeWorktreeFactory) Bind(root *RuntimeRoot) (RuntimeWorktree, 
 	}, state, nil
 }
 
-func (runtime *runtimeWorktreeAdapter) Attach(ctx context.Context, credential model.ShellCredential, operationID string, frame []byte) (runtimeAttachCredential, error) {
+func (runtime *runtimeWorktreeAdapter) Attach(ctx context.Context, credential model.ShellCredential, operationID string, frame []byte, release bool) (runtimeAttachCredential, error) {
 	if err := runtime.ready(); err != nil {
 		return runtimeAttachCredential{}, err
+	}
+	if release {
+		return runtimeAttachCredential{}, runtime.service.Release(ctx, credential, operationID)
 	}
 	snapshot, err := runtime.decoder.DecodeLiveSnapshot(frame)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -382,7 +383,7 @@ func (s *Service) Attach(ctx context.Context, request model.AttachRequest) (mode
 			return ErrUnauthorized
 		}
 		if existing, ok := state.Shells[request.Credential.ShellID]; ok {
-			if !model.VerifyShellCapability(existing.CapabilityVerifier, request.Credential.Capability) {
+			if !model.VerifyShellCapability(existing.CapabilityVerifier, request.Credential.Capability) || existing.RetiredRevision != 0 {
 				return ErrUnauthorized
 			}
 			receipt, found := receiptFor(*state, request.Credential.ShellID, request.OperationID)
@@ -395,7 +396,7 @@ func (s *Service) Attach(ctx context.Context, request model.AttachRequest) (mode
 			result = *cloneAttachResult(receipt.Attach)
 			return nil
 		}
-		if len(state.Shells) >= MaxShellRecords {
+		if len(state.Shells) >= MaxShellRecords && !reclaimRetiredShell(state) {
 			return errors.New("worktree shell limit reached")
 		}
 		if err := seedRegistryFromState(s.registry, state); err != nil {
@@ -439,6 +440,71 @@ func (s *Service) Attach(ctx context.Context, request model.AttachRequest) (mode
 		return nil
 	})
 	return result, err
+}
+
+// Release retires an authenticated shell and keeps only its release receipt.
+func (s *Service) Release(ctx context.Context, credential model.ShellCredential, operationID string) error {
+	if err := s.available(); err != nil {
+		return err
+	}
+	if err := validatePrivateRequest(operationID, credential); err != nil {
+		return err
+	}
+	fingerprint, err := fingerprintParts("release", credential.ShellID, operationID)
+	if err != nil {
+		return err
+	}
+	return s.store.WithTransaction(ctx, func(state *State) error {
+		shell, err := verifyShell(*state, credential)
+		if err != nil {
+			return err
+		}
+		receipt, found := receiptFor(*state, credential.ShellID, operationID)
+		if shell.RetiredRevision != 0 {
+			if found && receipt.Kind == ReceiptRelease && receipt.RequestFingerprint == fingerprint {
+				return nil
+			}
+			return ErrUnauthorized
+		}
+		if found {
+			return ErrUnauthorized
+		}
+		if shell.AppliedRevision != state.HeadRevision || shell.Behind || shell.Conflict != nil ||
+			shell.Pending.Kind != PendingNone || shell.LastRecoveredError != "" || len(shell.UnpublishedDelta) != 0 ||
+			!equalLiveStates(shell.AppliedBaseline, state.Shared) || !equalLiveStates(shell.CaptureBaseline, state.Shared) {
+			return ErrNeedsReconcile
+		}
+		state.Shells[credential.ShellID] = retiredShell(shell, state.HeadRevision)
+		removeShellReceipts(state, credential.ShellID)
+		appendReceipt(state, OperationReceipt{
+			ShellID: credential.ShellID, OperationID: operationID,
+			Kind: ReceiptRelease, RequestFingerprint: fingerprint,
+		})
+		return nil
+	})
+}
+
+func reclaimRetiredShell(state *State) bool {
+	var candidate string
+	var revision uint64
+	for id, shell := range state.Shells {
+		if CanGarbageCollectShell(*state, id) && (candidate == "" || shell.RetiredRevision < revision ||
+			(shell.RetiredRevision == revision && id < candidate)) {
+			candidate, revision = id, shell.RetiredRevision
+		}
+	}
+	if candidate == "" {
+		return false
+	}
+	delete(state.Shells, candidate)
+	removeShellReceipts(state, candidate)
+	return true
+}
+
+func removeShellReceipts(state *State, shellID string) {
+	state.OperationReceipts = slices.DeleteFunc(state.OperationReceipts, func(receipt OperationReceipt) bool {
+		return receipt.ShellID == shellID
+	})
 }
 
 func (s *Service) Publish(ctx context.Context, request model.PublishRequest) (model.PublishResult, error) {
@@ -836,7 +902,7 @@ func workflowStatusFromState(state State, shellID string) (model.WorktreeStatus,
 			status.ConflictCount++
 		}
 	}
-	if shell, ok := state.Shells[shellID]; ok {
+	if shell, ok := state.Shells[shellID]; ok && shell.RetiredRevision == 0 {
 		autoApply := state.AutoApplyDefault
 		if shell.AutoApplyOverride != nil {
 			autoApply = *shell.AutoApplyOverride
@@ -924,6 +990,9 @@ func (s *Service) replaceWorkflowGeneration(state *State, branch, oid string, do
 		}
 	}
 	for shellID, shell := range state.Shells {
+		if shell.RetiredRevision != 0 {
+			continue
+		}
 		shell.Behind = shell.AppliedRevision < state.HeadRevision || !equalLiveStates(shell.AppliedBaseline, state.Shared) || shell.Conflict != nil
 		shell.LastActiveRevision = state.HeadRevision
 		state.Shells[shellID] = shell
@@ -942,6 +1011,14 @@ func validatePrivateRequest(operationID string, credential model.ShellCredential
 }
 
 func authorizeShell(state State, credential model.ShellCredential) (ShellState, error) {
+	shell, err := verifyShell(state, credential)
+	if err == nil && shell.RetiredRevision != 0 {
+		return ShellState{}, ErrUnauthorized
+	}
+	return shell, err
+}
+
+func verifyShell(state State, credential model.ShellCredential) (ShellState, error) {
 	if !state.Materialized {
 		return ShellState{}, ErrUnauthorized
 	}

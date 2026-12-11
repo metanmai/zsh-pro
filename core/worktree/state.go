@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -66,6 +67,7 @@ const (
 	ReceiptPreparePull ReceiptKind = "prepare-pull"
 	ReceiptAcknowledge ReceiptKind = "acknowledge"
 	ReceiptResolve     ReceiptKind = "resolve-shared"
+	ReceiptRelease     ReceiptKind = "release"
 )
 
 type SnapshotFingerprint [32]byte
@@ -97,6 +99,7 @@ const (
 
 type ShellState struct {
 	CapabilityVerifier model.ShellCapabilityVerifier
+	RetiredRevision    uint64
 	AttachState        AttachState
 	AttachedRevision   uint64
 	AppliedRevision    uint64
@@ -164,6 +167,7 @@ type stateDTO struct {
 
 type shellStateDTO struct {
 	CapabilityVerifier string                    `json:"capability_verifier"`
+	RetiredRevision    uint64                    `json:"retired_revision,omitempty"`
 	AttachState        AttachState               `json:"attach_state"`
 	AttachedRevision   uint64                    `json:"attached_revision"`
 	AppliedRevision    uint64                    `json:"applied_revision"`
@@ -395,6 +399,12 @@ func validateShellState(shellID string, shell ShellState, head uint64) error {
 	if verifierZero(shell.CapabilityVerifier) {
 		return errors.New("shell state capability verifier is missing")
 	}
+	if shell.RetiredRevision != 0 {
+		if shell.RetiredRevision > head || !reflect.DeepEqual(shell, retiredShell(shell, shell.RetiredRevision)) {
+			return errors.New("detached shell record contains active state")
+		}
+		return nil
+	}
 	if shell.AttachState != AttachStateAtHead && shell.AttachState != AttachStateCleanReconcile {
 		return errors.New("shell attachment state is invalid")
 	}
@@ -498,7 +508,8 @@ func validateReceipts(state State) error {
 	counts := make(map[string]int)
 	seen := make(map[string]bool, len(state.OperationReceipts))
 	for _, receipt := range state.OperationReceipts {
-		if _, ok := state.Shells[receipt.ShellID]; !ok || !validStateToken(receipt.OperationID) {
+		shell, ok := state.Shells[receipt.ShellID]
+		if !ok || !validStateToken(receipt.OperationID) || (shell.RetiredRevision != 0) != (receipt.Kind == ReceiptRelease) {
 			return errors.New("operation receipt authority is invalid")
 		}
 		key := receipt.ShellID + "\x00" + receipt.OperationID
@@ -512,6 +523,11 @@ func validateReceipts(state State) error {
 		}
 		if err := validateReceiptUnion(receipt); err != nil {
 			return err
+		}
+	}
+	for shellID, shell := range state.Shells {
+		if shell.RetiredRevision != 0 && counts[shellID] != 1 {
+			return errors.New("detached shell record must have exactly one release receipt")
 		}
 	}
 	return nil
@@ -533,6 +549,9 @@ func validateReceiptUnion(receipt OperationReceipt) error {
 	}
 	if receipt.Resolve != nil {
 		count++
+	}
+	if receipt.Kind == ReceiptRelease && count == 0 {
+		return nil
 	}
 	if count != 1 {
 		return errors.New("operation receipt has a partial or contradictory result")
@@ -679,10 +698,11 @@ func IsLegalShellTransition(from, to ShellTransition) bool {
 
 func CanGarbageCollectShell(state State, shellID string) bool {
 	shell, ok := state.Shells[shellID]
-	if !ok || shell.LastActiveRevision >= state.HeadRevision || shell.Behind || shell.Conflict != nil || shell.Pending.Kind != PendingNone || len(shell.UnpublishedDelta) != 0 {
-		return false
-	}
-	return true
+	return ok && shell.RetiredRevision != 0 && validateShellState(shellID, shell, state.HeadRevision) == nil
+}
+
+func retiredShell(shell ShellState, revision uint64) ShellState {
+	return ShellState{CapabilityVerifier: shell.CapabilityVerifier, RetiredRevision: revision}
 }
 
 func applyStateChanges(states []model.LiveIdentityState, changes []model.LiveChange) ([]model.LiveIdentityState, error) {
@@ -810,7 +830,7 @@ func fromStateDTO(dto stateDTO) (State, error) {
 }
 
 func toShellDTO(shell ShellState) shellStateDTO {
-	return shellStateDTO{CapabilityVerifier: hex.EncodeToString(shell.CapabilityVerifier[:]), AttachState: shell.AttachState, AttachedRevision: shell.AttachedRevision, AppliedRevision: shell.AppliedRevision, AppliedBaseline: model.CloneLiveStates(shell.AppliedBaseline), CaptureBaseline: model.CloneLiveStates(shell.CaptureBaseline), UnpublishedDelta: model.CloneLiveChanges(shell.UnpublishedDelta), PresentAtAttach: cloneIdentities(shell.PresentAtAttach), Exclusions: cloneExclusions(shell.Exclusions), Transition: shell.Transition, Pending: toPendingDTO(shell.Pending), Behind: shell.Behind, AutoApplyOverride: cloneBool(shell.AutoApplyOverride), Conflict: cloneConflict(shell.Conflict), LastRecoveredError: shell.LastRecoveredError, LastActiveRevision: shell.LastActiveRevision}
+	return shellStateDTO{CapabilityVerifier: hex.EncodeToString(shell.CapabilityVerifier[:]), RetiredRevision: shell.RetiredRevision, AttachState: shell.AttachState, AttachedRevision: shell.AttachedRevision, AppliedRevision: shell.AppliedRevision, AppliedBaseline: model.CloneLiveStates(shell.AppliedBaseline), CaptureBaseline: model.CloneLiveStates(shell.CaptureBaseline), UnpublishedDelta: model.CloneLiveChanges(shell.UnpublishedDelta), PresentAtAttach: cloneIdentities(shell.PresentAtAttach), Exclusions: cloneExclusions(shell.Exclusions), Transition: shell.Transition, Pending: toPendingDTO(shell.Pending), Behind: shell.Behind, AutoApplyOverride: cloneBool(shell.AutoApplyOverride), Conflict: cloneConflict(shell.Conflict), LastRecoveredError: shell.LastRecoveredError, LastActiveRevision: shell.LastActiveRevision}
 }
 
 func fromShellDTO(dto shellStateDTO) (ShellState, error) {
@@ -822,7 +842,7 @@ func fromShellDTO(dto shellStateDTO) (ShellState, error) {
 	if err != nil {
 		return ShellState{}, err
 	}
-	return ShellState{CapabilityVerifier: verifier, AttachState: dto.AttachState, AttachedRevision: dto.AttachedRevision, AppliedRevision: dto.AppliedRevision, AppliedBaseline: model.CloneLiveStates(dto.AppliedBaseline), CaptureBaseline: model.CloneLiveStates(dto.CaptureBaseline), UnpublishedDelta: model.CloneLiveChanges(dto.UnpublishedDelta), PresentAtAttach: cloneIdentities(dto.PresentAtAttach), Exclusions: cloneExclusions(dto.Exclusions), Transition: dto.Transition, Pending: pending, Behind: dto.Behind, AutoApplyOverride: cloneBool(dto.AutoApplyOverride), Conflict: cloneConflict(dto.Conflict), LastRecoveredError: dto.LastRecoveredError, LastActiveRevision: dto.LastActiveRevision}, nil
+	return ShellState{CapabilityVerifier: verifier, RetiredRevision: dto.RetiredRevision, AttachState: dto.AttachState, AttachedRevision: dto.AttachedRevision, AppliedRevision: dto.AppliedRevision, AppliedBaseline: model.CloneLiveStates(dto.AppliedBaseline), CaptureBaseline: model.CloneLiveStates(dto.CaptureBaseline), UnpublishedDelta: model.CloneLiveChanges(dto.UnpublishedDelta), PresentAtAttach: cloneIdentities(dto.PresentAtAttach), Exclusions: cloneExclusions(dto.Exclusions), Transition: dto.Transition, Pending: pending, Behind: dto.Behind, AutoApplyOverride: cloneBool(dto.AutoApplyOverride), Conflict: cloneConflict(dto.Conflict), LastRecoveredError: dto.LastRecoveredError, LastActiveRevision: dto.LastActiveRevision}, nil
 }
 
 func toPendingDTO(pending PendingTransition) pendingTransitionDTO {

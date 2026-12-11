@@ -36,6 +36,10 @@ func (s *runtimeServiceSpy) remember(name string, credential model.ShellCredenti
 	s.credentials[name] = credential
 }
 
+func (s *runtimeServiceSpy) Release(context.Context, model.ShellCredential, string) error {
+	return nil
+}
+
 func (s *runtimeServiceSpy) Attach(_ context.Context, request model.AttachRequest) (model.AttachResult, error) {
 	s.remember("Attach", request.Credential)
 	return model.AttachResult{Revision: 1, Attached: true}, nil
@@ -195,7 +199,7 @@ func TestRuntimeWorktreeForwardsCredentialUnchangedAndKeepsSourcePrivate(t *test
 		},
 	}
 	ctx := context.Background()
-	attachResponse, err := runtime.Attach(ctx, credential, "attach-08", []byte("before"))
+	attachResponse, err := runtime.Attach(ctx, credential, "attach-08", []byte("before"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +320,7 @@ func TestRuntimeWorktreeFactoryBindsCanonicalDescriptorAndOwnsOnlyDuplicate(t *t
 		t.Fatal(err)
 	}
 	emptyFrame := []byte("ZP_LIVE_SNAPSHOT\x001\x00E\x00")
-	response, err := bound.Attach(context.Background(), runtimeTestCredential(t), "descriptor-attach-08", emptyFrame)
+	response, err := bound.Attach(context.Background(), runtimeTestCredential(t), "descriptor-attach-08", emptyFrame, false)
 	if err != nil {
 		t.Fatalf("bound runtime followed replaced path instead of authenticated descriptor: %v", err)
 	}

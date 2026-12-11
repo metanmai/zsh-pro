@@ -564,14 +564,19 @@ func (s *StateStore) clearRecoveredPersistenceMarker(lock *os.File) error {
 }
 
 func projectRecoveredPersistence(state *State) bool {
-	if state == nil || len(state.Shells) == 0 {
+	if state == nil {
 		return false
 	}
+	projected := false
 	for shellID, shell := range state.Shells {
+		if shell.RetiredRevision != 0 {
+			continue
+		}
 		shell.LastRecoveredError = RecoveredPersistence
 		state.Shells[shellID] = shell
+		projected = true
 	}
-	return true
+	return projected
 }
 
 func acquireStateLock(ctx context.Context, fd int) error {

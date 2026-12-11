@@ -19,6 +19,116 @@ import (
 	storepkg "zsh-pro/core/store"
 )
 
+func TestAuthenticatedReleaseReclaimsOnlyRetiredShells(t *testing.T) {
+	ctx := context.Background()
+	h := materializedServiceHarness(t, fakeLiveSecretPolicy{})
+	active := serviceCredential(t, "shell-000", 1)
+	h.attach(t, active, "attach")
+	forward := func(id int) model.ShellCredential {
+		return serviceCredential(t, fmt.Sprintf("shell-%03d", id), 2)
+	}
+	for id := MaxShellRecords - 1; id >= 1; id-- {
+		credential := forward(id)
+		h.attach(t, credential, "attach")
+		if err := h.service.Release(ctx, credential, "release"); err != nil {
+			t.Fatalf("release %d: %v", id, err)
+		}
+	}
+	first := forward(1)
+	reopened := reopenService(t, h.root, fakeLiveSecretPolicy{})
+	if err := reopened.Release(ctx, first, "release"); err != nil {
+		t.Fatalf("release replay after reopening: %v", err)
+	}
+	for _, test := range []struct {
+		credential model.ShellCredential
+		operation  string
+	}{
+		{serviceCredential(t, first.ShellID, 3), "release"},
+		{first, "other-release"},
+		{active, "attach"},
+	} {
+		if err := reopened.Release(ctx, test.credential, test.operation); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("wrong release authority: %v", err)
+		}
+	}
+	state := h.state(t)
+	if state.HeadRevision != 1 || len(state.Shells) != MaxShellRecords || len(state.OperationReceipts) != MaxShellRecords {
+		t.Fatalf("unexpected state before reclamation: revision %d, shells %d, receipts %d", state.HeadRevision, len(state.Shells), len(state.OperationReceipts))
+	}
+	h.attach(t, forward(MaxShellRecords), "attach")
+	state = h.state(t)
+	if _, found := state.Shells[first.ShellID]; found || len(state.Shells) != MaxShellRecords {
+		t.Fatal("attach did not reclaim the lexically first tombstone at the cap")
+	}
+	if _, found := receiptFor(state, first.ShellID, "release"); found {
+		t.Fatal("retired shell reclamation left its receipt")
+	}
+	if err := reopened.Release(ctx, first, "release"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("reclaimed release replay: %v", err)
+	}
+	if _, err := h.service.Publish(ctx, model.PublishRequest{
+		Credential: forward(2), OperationID: "publish", AcknowledgedRevision: state.HeadRevision,
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("retired credential retained publish authority: %v", err)
+	}
+	published := h.publish(t, active, "publish", state.HeadRevision, model.LiveChange{
+		Kind: model.LiveUpdate, Identity: model.Identity{Kind: model.LiveEnv, Name: "EDITOR"}, Value: model.ScalarLiveValue("changed"),
+	})
+	if published.SharedRevision != 2 {
+		t.Fatal("reclamation interrupted the original active shell")
+	}
+	if err := h.service.Release(ctx, active, "release"); !errors.Is(err, ErrNeedsReconcile) {
+		t.Fatalf("behind shell was allowed to retire: %v", err)
+	}
+}
+
+func TestReleaseSerializesWithPublishing(t *testing.T) {
+	ctx := context.Background()
+	h := materializedServiceHarness(t, fakeLiveSecretPolicy{})
+	credential := serviceCredential(t, "shell-race", 4)
+	attached := h.attach(t, credential, "attach")
+	other := reopenService(t, h.root, fakeLiveSecretPolicy{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	publishDone := make(chan error, 1)
+	h.store.faults.beforeRename = func() error {
+		close(started)
+		<-release
+		return nil
+	}
+	go func() {
+		_, err := h.service.Publish(ctx, model.PublishRequest{
+			Credential: credential, OperationID: "publish", AcknowledgedRevision: attached.Revision,
+			Delta: []model.LiveChange{{
+				Kind: model.LiveUpdate, Identity: model.Identity{Kind: model.LiveEnv, Name: "EDITOR"},
+				Value: model.ScalarLiveValue("concurrent"),
+			}},
+		})
+		publishDone <- err
+	}()
+	select {
+	case <-started:
+	case err := <-publishDone:
+		t.Fatalf("publish did not reach the write barrier: %v", err)
+	}
+	contender := make(chan struct{})
+	other.store.faults.beforeLockAcquisition = func() { close(contender) }
+	releaseDone := make(chan error, 1)
+	go func() { releaseDone <- other.Release(ctx, credential, "release") }()
+	<-contender
+	close(release)
+	if err := <-publishDone; err != nil {
+		t.Fatalf("publish at lock barrier: %v", err)
+	}
+	if err := <-releaseDone; !errors.Is(err, ErrNeedsReconcile) {
+		t.Fatalf("concurrent release removed a shell that was behind: %v", err)
+	}
+	state := h.state(t)
+	if state.Shells[credential.ShellID].RetiredRevision != 0 || state.HeadRevision != attached.Revision+1 {
+		t.Fatal("publish and release did not resolve as one serialized outcome")
+	}
+}
+
 func TestMaterializeIsExactIdempotentAndMismatchRequiresRecovery(t *testing.T) {
 	harness := newServiceHarness(t, fakeLiveSecretPolicy{})
 	committed := serviceCommitted("shared")

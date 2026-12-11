@@ -921,6 +921,128 @@ func firstSyncHead(t *testing.T, runtimeRoot string) uint64 {
 	return state.HeadRevision
 }
 
+func TestWorktreeDetachLifecycle(t *testing.T) {
+	for _, binary := range []string{"git", "zsh"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("%s not installed", binary)
+		}
+	}
+	testRoot, binary := buildFirstSyncBinary(t)
+	fixture := newFirstSyncFixture(t, testRoot, binary, "detach")
+	readShell := func(id string) worktree.ShellState {
+		t.Helper()
+		store, err := worktree.OpenStateStore(fixture.runtimeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		state, err := store.Read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		shell, ok := state.Shells[id]
+		if !ok {
+			t.Fatalf("shell %s missing from state", id)
+		}
+		return shell
+	}
+	for _, mode := range []string{"deactivate", "exit", "lost-reply"} {
+		t.Run(mode, func(t *testing.T) {
+			shell, _ := fixture.shell(t, "")
+			prelude := firstSyncCredentialPrelude()
+			switch mode {
+			case "exit":
+				prelude = strings.Replace(prelude, strings.Repeat("d", 64), strings.Repeat("e", 64), 1)
+			case "lost-reply":
+				prelude = strings.Replace(prelude, strings.Repeat("d", 64), strings.Repeat("f", 64), 1)
+			}
+			id := strings.TrimSpace(shell.runOK(t, prelude+"\nsource "+worktreeShellQuote(fixture.loader)+` || return 10
+zsh-pro sync || return 11
+print -r -- "$ZP_WORKTREE_SHELL_ID"
+`))
+			if len(id) != 64 || readShell(id).RetiredRevision != 0 {
+				t.Fatalf("expected one active shell, got %q", id)
+			}
+			if mode == "lost-reply" {
+				output := shell.runOK(t, `functions -c _zp_worktree_invoke _zp_real_worktree_invoke
+_zp_worktree_invoke() {
+  _zp_real_worktree_invoke "$@" || return $?
+  if [[ "$1:$3" == attach:release ]]; then
+    : ${(P)2::=}
+  fi
+  return 0
+}
+deactivate
+print -r -- "${ZP_LAST_RUNTIME_STATUS-}|${+ZP_WORKTREE_CAPABILITY}|survived"
+unfunction _zp_worktree_invoke
+functions -c _zp_real_worktree_invoke _zp_worktree_invoke
+`)
+				if output != "1|1|survived\n" || readShell(id).RetiredRevision != 2 {
+					t.Fatalf("lost reply did not preserve retry credentials after retirement: %q", output)
+				}
+			}
+			if mode != "exit" {
+				output := shell.runOK(t, `deactivate
+[[ -z "${zshexit_functions[(r)_zp_worktree_detach]}" ]] || return 12
+print -r -- "${ZP_LAST_RUNTIME_STATUS-}|${+ZP_WORKTREE_CAPABILITY}|survived"`)
+				if output != "0|0|survived\n" {
+					t.Fatalf("deactivation did not clean up after release: %q", output)
+				}
+			} else {
+				shell.close()
+				if !shell.cmd.ProcessState.Success() {
+					t.Fatalf("normal shell exit failed: %s", shell.cmd.ProcessState)
+				}
+			}
+			if terminal := readShell(id); terminal.RetiredRevision != 2 || terminal.AppliedRevision != 0 || len(terminal.CaptureBaseline) != 0 {
+				t.Fatalf("expected value-free tombstone at revision 2, got retirement %d", terminal.RetiredRevision)
+			}
+		})
+	}
+}
+
+func TestWorktreeAuthenticatedReleaseChurn(t *testing.T) {
+	for _, binary := range []string{"git", "zsh"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("%s not installed", binary)
+		}
+	}
+	testRoot, binary := buildFirstSyncBinary(t)
+	fixture := newFirstSyncFixture(t, testRoot, binary, "detach-churn")
+	for index := 1; index <= worktree.MaxShellRecords+1; index++ {
+		t.Run(strconv.Itoa(index), func(t *testing.T) {
+			shell, _ := fixture.shell(t, "")
+			// Match the existing canonical alias on attach and exercise distinct
+			// credentials through the production transport and zshexit hook.
+			prelude := fmt.Sprintf("typeset -g ZP_WORKTREE_SHELL_ID=%064x ZP_WORKTREE_CAPABILITY=%064x", index, index+256)
+			command := prelude + "\nalias zp15_first_sync='print -r -- " + firstSyncCanonicalValue + "'\nsource " + worktreeShellQuote(fixture.loader) + ` || return 10
+zsh-pro sync || return 11
+print -r -- "${ZP_WORKTREE_ATTACHED}:sentinel"
+`
+			if output := shell.runOK(t, command); output != "1:sentinel\n" {
+				t.Fatalf("unexpected attachment result: %q", output)
+			}
+			shell.close()
+		})
+	}
+	store, err := worktree.OpenStateStore(fixture.runtimeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	state, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Shells) != worktree.MaxShellRecords || state.HeadRevision != 2 {
+		t.Fatalf("churn changed canonical head or escaped the cap: revision %d, shells %d", state.HeadRevision, len(state.Shells))
+	}
+	latest := fmt.Sprintf("%064x", worktree.MaxShellRecords+1)
+	if state.Shells[latest].RetiredRevision != 2 {
+		t.Fatal("129th clean lifecycle did not retire")
+	}
+}
+
 func TestWorktreeFirstExplicitSyncReconciles(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
