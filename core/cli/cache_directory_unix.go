@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"zsh-pro/core/util"
 )
 
 // secureCacheDirectory walks every component by descriptor with O_NOFOLLOW.
@@ -24,7 +26,7 @@ func secureCacheDirectory(path string) (*cacheDirectoryState, error) {
 	if !filepath.IsAbs(path) || path == "/" {
 		return nil, errors.New("cached loader directory must name a private absolute directory")
 	}
-	path, err := cacheTraversalPath(path)
+	path, err := util.TraversalPath(path)
 	if err != nil {
 		return nil, err
 	}

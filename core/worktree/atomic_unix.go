@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"zsh-pro/core/util"
 )
 
 const (
@@ -257,6 +259,10 @@ func openStateRootNoFollow(path string) (*os.File, error) {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) || clean == string(filepath.Separator) {
 		return nil, fmt.Errorf("%w: root must be a non-root absolute path", ErrStateStoreAuthentication)
+	}
+	clean, err := util.TraversalPath(clean)
+	if err != nil {
+		return nil, err
 	}
 	fd, err := syscall.Open(string(filepath.Separator), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {

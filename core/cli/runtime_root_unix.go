@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"zsh-pro/core/util"
 )
 
 // secureRuntimeRoot walks every absolute-path component with descriptor-
@@ -21,6 +23,10 @@ func secureRuntimeRoot(root string) (*RuntimeRoot, error) {
 		return nil, fmt.Errorf("runtime root must name a private absolute directory")
 	}
 
+	root, err := util.TraversalPath(root)
+	if err != nil {
+		return nil, err
+	}
 	euid := uint32(os.Geteuid())
 	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {

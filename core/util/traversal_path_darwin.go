@@ -1,6 +1,6 @@
 //go:build darwin
 
-package cli
+package util
 
 import (
 	"errors"
@@ -10,13 +10,13 @@ import (
 	"syscall"
 )
 
-// cacheTraversalPath recognizes the immutable macOS compatibility aliases
+// TraversalPath recognizes the immutable macOS compatibility aliases
 // before descriptor-only traversal. /var and /tmp are root-owned symlinks to
 // /private on stock macOS, while the cache traversal deliberately rejects all
 // symlinks. Rewriting only after the exact link text is authenticated lets a
 // legitimate HOME below either alias work without accepting a caller-selected
 // link or reopening the resolved cache path by name.
-func cacheTraversalPath(path string) (string, error) {
+func TraversalPath(path string) (string, error) {
 	for _, alias := range []struct {
 		path   string
 		target string
